@@ -8,6 +8,12 @@ $script:ReleaseCompany = 'NewbieElton'
 $script:ReleaseAssemblyName = 'CustomSettings'
 $script:RuntimePluginEntry = 'plugins/CustomSettings.dll'
 $script:RuntimeDataEntry = 'data/Blasphemous.NewbieEltonLibs.dll'
+$script:ReleasePackageDependencyTargetFramework = '.NETFramework3.5'
+$script:ReleasePackageDependencies = @(
+    [pscustomobject]@{ Id = 'Blasphemous.GameLibs'; Version = '4.0.67'; Exclude = 'Build,Analyzers' }
+    [pscustomobject]@{ Id = 'Blasphemous.ModdingAPI'; Version = '3.0.1'; Exclude = 'Build,Analyzers' }
+    [pscustomobject]@{ Id = 'Blasphemous.NewbieEltonLibs'; Version = '0.2.1'; Exclude = 'Build,Analyzers' }
+)
 
 function Get-ExpectedPackageFileName {
     <#
@@ -353,6 +359,208 @@ function Get-ReleaseZipEntrySha256 {
     }
 }
 
+function Read-ReleasePackageContract {
+    <#
+    .SYNOPSIS
+    Verifies the established nupkg identity, assets, generated XML docs, and
+    dependency metadata without running MSBuild or trusting package filenames.
+
+    .DESCRIPTION
+    The observed SDK 10.0.401 package contains exactly a nuspec, the packed
+    CustomSettings.dll, its generated CustomSettings.xml documentation, OPC
+    relationship/content-type metadata, and one core-properties part. Tests,
+    symbols, PDBs, and any other entry are refused. The nuspec keeps the raw
+    tag-derived version and repository identity. The optional expected hashes
+    let draft preparation bind these contents to freshly built files and let
+    the publisher revalidate the downloaded artifact against its exported
+    digest and release version before any authentication or push.
+    #>
+    [OutputType([pscustomobject])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$PackagePath,
+
+        [Parameter(Mandatory)]
+        [string]$Version,
+
+        [AllowEmptyString()]
+        [string]$ExpectedPluginSha256 = '',
+
+        [AllowEmptyString()]
+        [string]$ExpectedDocumentationSha256 = ''
+    )
+    $fullPath = [IO.Path]::GetFullPath($PackagePath)
+    if (-not [IO.File]::Exists($fullPath)) {
+        throw "Package file was not found: $fullPath"
+    }
+    $archive = [IO.Compression.ZipFile]::OpenRead($fullPath)
+    try {
+        [string[]]$entryNames = @($archive.Entries | ForEach-Object { $_.FullName })
+        foreach ($entryName in $entryNames) {
+            if ([string]::IsNullOrEmpty($entryName) -or $entryName.EndsWith('/')) {
+                throw "Package contains a directory or blank entry '$entryName' rather than only expected files."
+            }
+            $sameNameCount = @($entryNames | Where-Object { $_ -ceq $entryName }).Count
+            if ($sameNameCount -ne 1) {
+                throw "Package contains duplicate entry name '$entryName'."
+            }
+        }
+
+        $nuspecEntries = @($archive.Entries | Where-Object { $_.FullName -cmatch '\A[^/]+\.nuspec\z' })
+        if ($nuspecEntries.Count -ne 1) {
+            throw "Expected exactly one nuspec in the explicitly packed nupkg; found $($nuspecEntries.Count)."
+        }
+        $reader = [IO.StreamReader]::new($nuspecEntries[0].Open(), [Text.Encoding]::UTF8)
+        try {
+            $nuspecText = $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+        $nuspec = [Xml.XmlDocument]::new()
+        $nuspec.XmlResolver = $null
+        try {
+            $nuspec.LoadXml($nuspecText)
+        } catch {
+            throw "The package nuspec is not well-formed XML: $($_.Exception.Message)"
+        }
+        $idNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='id']")
+        $versionNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='version']")
+        $titleNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='title']")
+        $authorsNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='authors']")
+        if ($null -eq $idNode -or $null -eq $versionNode -or $null -eq $titleNode -or $null -eq $authorsNode) {
+            throw 'The package nuspec does not contain the expected identity, version, title, and authors metadata.'
+        }
+        $packageId = $idNode.InnerText
+        $nuspecVersion = $versionNode.InnerText
+        $packageTitle = $titleNode.InnerText
+        $packageAuthors = $authorsNode.InnerText.Trim()
+        if ($packageId -cne $script:ReleasePackageId) {
+            throw "Unexpected package identity '$packageId'; expected '$($script:ReleasePackageId)'."
+        }
+        if ($nuspecVersion -cne $Version) {
+            throw "The package nuspec version '$nuspecVersion' does not preserve the raw tag-derived release version '$Version'."
+        }
+        if ($packageTitle -cne $script:ReleaseProjectTitle) {
+            throw "Unexpected package title '$packageTitle'; expected '$($script:ReleaseProjectTitle)'."
+        }
+        if ($packageAuthors -cne $script:ReleaseCompany) {
+            throw "Unexpected package authors '$packageAuthors'; expected '$($script:ReleaseCompany)'."
+        }
+        if ($nuspecEntries[0].FullName -cne "$packageId.nuspec") {
+            throw "Unexpected package nuspec filename '$($nuspecEntries[0].FullName)'; expected '$packageId.nuspec'."
+        }
+
+        $dependenciesNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='dependencies']")
+        if ($null -eq $dependenciesNode) {
+            throw 'The package nuspec does not contain dependency metadata.'
+        }
+        $dependencyGroups = @($dependenciesNode.SelectNodes("*[local-name()='group']"))
+        $ungroupedDependencies = @($dependenciesNode.SelectNodes("*[local-name()='dependency']"))
+        if ($dependencyGroups.Count -ne 1 -or $ungroupedDependencies.Count -ne 0) {
+            throw 'The package nuspec dependency metadata must contain exactly one framework group and no ungrouped dependencies.'
+        }
+        $dependencyGroup = $dependencyGroups[0]
+        $targetFramework = $dependencyGroup.GetAttribute('targetFramework')
+        if ($targetFramework -cne $script:ReleasePackageDependencyTargetFramework) {
+            throw "Unexpected package dependency target framework '$targetFramework'; expected '$($script:ReleasePackageDependencyTargetFramework)'."
+        }
+        $dependencyNodes = @($dependencyGroup.SelectNodes("*[local-name()='dependency']"))
+        if ($dependencyNodes.Count -ne $script:ReleasePackageDependencies.Count) {
+            throw "Unexpected package dependency count $($dependencyNodes.Count); expected $($script:ReleasePackageDependencies.Count)."
+        }
+        [object[]]$observedDependencies = @(foreach ($expectedDependency in $script:ReleasePackageDependencies) {
+            $matchingNodes = @($dependencyNodes | Where-Object { $_.GetAttribute('id') -ceq $expectedDependency.Id })
+            if ($matchingNodes.Count -ne 1) {
+                throw "Package dependency '$($expectedDependency.Id)' must appear exactly once; found $($matchingNodes.Count)."
+            }
+            $node = $matchingNodes[0]
+            $actualDependencyVersion = $node.GetAttribute('version')
+            if ($actualDependencyVersion -cne $expectedDependency.Version) {
+                throw "Package dependency '$($expectedDependency.Id)' version '$actualDependencyVersion' does not preserve the established version '$($expectedDependency.Version)'."
+            }
+            $actualExclude = $node.GetAttribute('exclude')
+            if ($actualExclude -cne $expectedDependency.Exclude) {
+                throw "Package dependency '$($expectedDependency.Id)' exclude '$actualExclude' does not preserve the established exclude '$($expectedDependency.Exclude)'."
+            }
+            [pscustomobject]@{
+                Id = $expectedDependency.Id
+                Version = $actualDependencyVersion
+                Exclude = $actualExclude
+            }
+        })
+
+        $requiredEntries = @(
+            "$packageId.nuspec",
+            'lib/net35/CustomSettings.dll',
+            'lib/net35/CustomSettings.xml',
+            '_rels/.rels',
+            '[Content_Types].xml'
+        )
+        $corePropertiesEntries = @($entryNames | Where-Object { $_ -cmatch '\Apackage/services/metadata/core-properties/[^/]+\.psmdcp\z' })
+        $allowedEntries = @($requiredEntries + $corePropertiesEntries)
+        $missingEntries = @($requiredEntries | Where-Object { $entryNames -cnotcontains $_ })
+        $unexpectedEntries = @($entryNames | Where-Object { $allowedEntries -cnotcontains $_ })
+        if ($corePropertiesEntries.Count -ne 1 -or $missingEntries.Count -ne 0 -or $unexpectedEntries.Count -ne 0) {
+            $missingText = if ($missingEntries.Count -eq 0) { '<none>' } else { $missingEntries -join ', ' }
+            $unexpectedText = if ($unexpectedEntries.Count -eq 0) { '<none>' } else { $unexpectedEntries -join ', ' }
+            throw "Unexpected package entries. Required entries missing: $missingText. Unexpected entries: $unexpectedText. Core-properties parts: $($corePropertiesEntries.Count) (expected exactly one)."
+        }
+
+        $pluginEntry = @($archive.Entries | Where-Object { $_.FullName -ceq 'lib/net35/CustomSettings.dll' })[0]
+        $packagePluginSha256 = Get-ReleaseZipEntrySha256 -Entry $pluginEntry
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedPluginSha256) -and $packagePluginSha256 -cne $ExpectedPluginSha256.ToLowerInvariant()) {
+            throw "The plugin inside the package does not match the freshly built Release plugin. Built $ExpectedPluginSha256, packed $packagePluginSha256."
+        }
+
+        $documentationEntry = @($archive.Entries | Where-Object { $_.FullName -ceq 'lib/net35/CustomSettings.xml' })[0]
+        if ($documentationEntry.Length -le 0) {
+            throw 'The package XML documentation at lib/net35/CustomSettings.xml is empty.'
+        }
+        $packageDocumentationSha256 = Get-ReleaseZipEntrySha256 -Entry $documentationEntry
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedDocumentationSha256) -and $packageDocumentationSha256 -cne $ExpectedDocumentationSha256.ToLowerInvariant()) {
+            throw "The generated XML documentation inside the package does not match the freshly generated CustomSettings.xml. Expected $ExpectedDocumentationSha256, packed $packageDocumentationSha256."
+        }
+        $documentationReader = [IO.StreamReader]::new($documentationEntry.Open(), [Text.Encoding]::UTF8)
+        try {
+            $documentationText = $documentationReader.ReadToEnd()
+        } finally {
+            $documentationReader.Dispose()
+        }
+        $documentation = [Xml.XmlDocument]::new()
+        $documentation.XmlResolver = $null
+        try {
+            $documentation.LoadXml($documentationText)
+        } catch {
+            throw "The package XML documentation at lib/net35/CustomSettings.xml is not well-formed XML: $($_.Exception.Message)"
+        }
+        $documentationAssembly = $documentation.SelectSingleNode("/*[local-name()='doc']/*[local-name()='assembly']/*[local-name()='name']")
+        if ($null -eq $documentationAssembly -or $documentationAssembly.InnerText.Trim() -cne $script:ReleaseAssemblyName) {
+            throw "The package XML documentation must describe the $($script:ReleaseAssemblyName) assembly."
+        }
+        $documentationMembers = @($documentation.SelectNodes("/*[local-name()='doc']/*[local-name()='members']/*[local-name()='member']"))
+        if ($documentationMembers.Count -eq 0) {
+            throw 'The package XML documentation contains no documented members.'
+        }
+        [string[]]$packageEntries = @($entryNames | Sort-Object)
+    } finally {
+        $archive.Dispose()
+    }
+
+    [pscustomobject]@{
+        PackagePath = $fullPath
+        PackageEntries = $packageEntries
+        PackageId = $packageId
+        NuspecVersion = $nuspecVersion
+        PackageTitle = $packageTitle
+        PackageAuthors = $packageAuthors
+        PackagePluginSha256 = $packagePluginSha256
+        PackageDocumentationSha256 = $packageDocumentationSha256
+        DependencyTargetFramework = $targetFramework
+        PackageDependencies = @($observedDependencies)
+    }
+}
+
 function Test-ReleaseArtifacts {
     <#
     .SYNOPSIS
@@ -366,9 +574,11 @@ function Test-ReleaseArtifacts {
 
     The distribution directory must contain exactly one nupkg. Its filename uses
     the observed NuGet normalization (build metadata omitted), its nuspec keeps
-    the raw tag-derived version and project title, and its packed plugin equals
-    the freshly built assembly. The nupkg is checked locally and is never an
-    input to the GitHub draft helper.
+    the raw tag-derived version, identity, title, authors, and established
+    dependency metadata, and its packed plugin and generated CustomSettings.xml
+    equal the freshly built files. No test assemblies or other unexpected
+    entries are allowed. The nupkg is checked locally and is never an input to
+    the GitHub draft helper.
     #>
     [OutputType([pscustomobject])]
     [CmdletBinding()]
@@ -388,9 +598,10 @@ function Test-ReleaseArtifacts {
     }
     $restoredData = [IO.Path]::GetFullPath($RestoredDataDll)
     $builtPlugin = Join-Path $root 'Blasphemous.CustomSettings/bin/Release/CustomSettings.dll'
+    $builtDocumentation = Join-Path $root 'Blasphemous.CustomSettings/bin/Release/CustomSettings.xml'
     $runtimeZip = Join-Path $root 'publish/CustomSettings.zip'
     $packageDirectory = Join-Path $root 'artifacts/release/package'
-    foreach ($inputFile in @($builtPlugin, $restoredData, $runtimeZip)) {
+    foreach ($inputFile in @($builtPlugin, $builtDocumentation, $restoredData, $runtimeZip)) {
         if (-not [IO.File]::Exists($inputFile)) {
             throw "Required Release artifact was not found: $inputFile"
         }
@@ -400,6 +611,7 @@ function Test-ReleaseArtifacts {
     }
 
     $pluginSha256 = Get-ReleaseFileSha256 -LiteralPath $builtPlugin
+    $documentationSha256 = Get-ReleaseFileSha256 -LiteralPath $builtDocumentation
     $dataSha256 = Get-ReleaseFileSha256 -LiteralPath $restoredData
     $expectedEntries = [ordered]@{
         'plugins/CustomSettings.dll' = @{ Path = $builtPlugin; Sha256 = $pluginSha256; Label = 'freshly built plugin' }
@@ -442,52 +654,7 @@ function Test-ReleaseArtifacts {
         throw "Unexpected package filename '$($package.Name)'; expected '$expectedPackageName' for the NuGet-normalized release version."
     }
 
-    $packageArchive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
-    try {
-        $nuspecEntries = @($packageArchive.Entries | Where-Object { $_.FullName -cmatch '\A[^/]+\.nuspec\z' })
-        if ($nuspecEntries.Count -ne 1) {
-            throw "Expected exactly one nuspec in the explicitly packed nupkg; found $($nuspecEntries.Count)."
-        }
-        $reader = [IO.StreamReader]::new($nuspecEntries[0].Open(), [Text.Encoding]::UTF8)
-        try {
-            $nuspecText = $reader.ReadToEnd()
-        } finally {
-            $reader.Dispose()
-        }
-        $nuspec = [Xml.XmlDocument]::new()
-        $nuspec.XmlResolver = $null
-        $nuspec.LoadXml($nuspecText)
-        $idNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='id']")
-        $versionNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='version']")
-        $titleNode = $nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='title']")
-        if ($null -eq $idNode -or $null -eq $versionNode -or $null -eq $titleNode) {
-            throw 'The package nuspec does not contain the expected identity, version, and title metadata.'
-        }
-        $packageId = $idNode.InnerText
-        $nuspecVersion = $versionNode.InnerText
-        $packageTitle = $titleNode.InnerText
-        if ($packageId -cne $script:ReleasePackageId) {
-            throw "Unexpected package identity '$packageId'; expected '$($script:ReleasePackageId)'."
-        }
-        if ($nuspecVersion -cne $Version) {
-            throw "The package nuspec version '$nuspecVersion' does not preserve the raw tag-derived release version '$Version'."
-        }
-        if ($packageTitle -cne $script:ReleaseProjectTitle) {
-            throw "Unexpected package title '$packageTitle'; expected '$($script:ReleaseProjectTitle)'."
-        }
-
-        $packedPlugins = @($packageArchive.Entries | Where-Object { $_.FullName -ceq 'lib/net35/CustomSettings.dll' })
-        if ($packedPlugins.Count -ne 1) {
-            throw 'The package must contain exactly one packed plugin at lib/net35/CustomSettings.dll.'
-        }
-        $packagePluginSha256 = Get-ReleaseZipEntrySha256 -Entry $packedPlugins[0]
-        if ($packagePluginSha256 -cne $pluginSha256) {
-            throw "The plugin inside the package does not match the freshly built Release plugin. Built $pluginSha256, packed $packagePluginSha256."
-        }
-        [string[]]$packageEntries = @($packageArchive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
-    } finally {
-        $packageArchive.Dispose()
-    }
+    $contract = Read-ReleasePackageContract -PackagePath $package.FullName -Version $Version -ExpectedPluginSha256 $pluginSha256 -ExpectedDocumentationSha256 $documentationSha256
 
     [pscustomobject]@{
         ZipPath = $runtimeZip
@@ -498,10 +665,13 @@ function Test-ReleaseArtifacts {
         RestoredDataDll = $restoredData
         PackagePath = $package.FullName
         PackageSha256 = Get-ReleaseFileSha256 -LiteralPath $package.FullName
-        PackageId = $packageId
-        NuspecVersion = $nuspecVersion
-        PackageTitle = $packageTitle
-        PackagePluginSha256 = $packagePluginSha256
-        PackageEntries = $packageEntries
+        PackageId = $contract.PackageId
+        NuspecVersion = $contract.NuspecVersion
+        PackageTitle = $contract.PackageTitle
+        PackageAuthors = $contract.PackageAuthors
+        PackagePluginSha256 = $contract.PackagePluginSha256
+        PackageDocumentationSha256 = $contract.PackageDocumentationSha256
+        PackageDependencies = $contract.PackageDependencies
+        PackageEntries = $contract.PackageEntries
     }
 }

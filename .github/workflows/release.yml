@@ -14,6 +14,9 @@ jobs:
   prepare-draft:
     name: Validate, build, and prepare draft release
     runs-on: windows-latest
+    outputs:
+      release-version: ${{ steps.release.outputs.version }}
+      package-sha256: ${{ steps.verify-artifacts.outputs.package-sha256 }}
     permissions:
       contents: write
 
@@ -31,6 +34,7 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Validate tag and fresh origin/main ancestry
+        id: release
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -48,6 +52,7 @@ jobs:
 
           # This validated ASCII SemVer text is consumed as a release-only MSBuild override.
           "RELEASE_VERSION=$($metadata.Version)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "version=$($metadata.Version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Restore dependencies
         shell: pwsh
@@ -81,6 +86,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed with exit code $LASTEXITCODE." }
 
       - name: Verify fresh runtime ZIP and explicit package
+        id: verify-artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -100,6 +106,7 @@ jobs:
           Write-Host "ModInfo identity '$($metadataReport.ModInfoId)' / '$($metadataReport.ModInfoName)' / '$($metadataReport.ModInfoAuthor)', MOD_VERSION '$($metadataReport.ModInfoVersion)'."
           Write-Host "Compiled plugin assembly '$($metadataReport.AssemblyName)': AssemblyVersion '$($metadataReport.AssemblyVersion)', compiled file version '$($metadataReport.CompiledFileVersion)', FileVersionInfo FileVersion '$($metadataReport.FileVersion)', compiled informational version '$($metadataReport.InformationalVersion)', ProductVersion '$($metadataReport.ProductVersion)'."
           Write-Host 'Metadata was checked against the release normalization observed with .NET SDK 10.0.401, including a real Git checkout with SourceRevisionId suppressed only on release commands; a different toolchain normalization fails for review.'
+          "package-sha256=$($report.PackageSha256)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Revalidate fresh origin/main ancestry before GitHub draft handling
         shell: pwsh
@@ -129,3 +136,125 @@ jobs:
           $result = Sync-DraftRelease -Tag $env:RELEASE_TAG -ProjectFile ./Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj -ZipPath ./publish/CustomSettings.zip -Repository $env:GH_REPO
           Write-Host "GitHub result: $($result.Action) for literal tag '$($result.Tag)'; release title '$($result.ExistingTitle)'."
           Write-Host 'Only a draft was prepared. This workflow never publishes it, changes its prerelease flag, or certifies it as ready to publish; review the retained draft manually.'
+
+      # The optional NuGet job runs only after this job succeeds, so a prepared
+      # draft is retained even if later NuGet authentication or push fails.
+      # Only the already verified nupkg is handed off; the runtime ZIP and the
+      # GitHub draft assets are never part of this Actions artifact.
+      - name: Store verified nupkg for optional NuGet publication
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuget-package
+          path: artifacts/release/package/*.nupkg
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish-nuget:
+    name: Optionally publish NuGet package with OIDC trusted publishing
+    needs: prepare-draft
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out release tooling without persisted credentials
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Pin the NuGet client used in the separate job to the same maintained
+      # SDK family used to observe the push and occupied-version output signals.
+      - name: Set up .NET 10 SDK for the NuGet client
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      # This gate always runs after the draft job succeeded. Absence of the
+      # repository username produces a visible warning and a disabled flag;
+      # every step that could authenticate, download, or push is then skipped.
+      - name: Check optional NuGet configuration
+        id: nuget-config
+        shell: pwsh
+        env:
+          NUGET_USERNAME: ${{ secrets.NUGET_USERNAME }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/ReleaseNuGet.ps1
+
+          $configuration = Resolve-ReleaseNuGetConfiguration -UserName $env:NUGET_USERNAME
+          "enabled=$($configuration.Enabled.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # Download is same-run only: no repository, run id, or alternate token is
+      # supplied. The artifact contains only the nupkg validated below.
+      - name: Download validated NuGet package artifact
+        if: steps.nuget-config.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: nuget-package
+          path: artifacts/nuget
+
+      # Recheck filename, digest, identity, generated XML documentation,
+      # dependencies, and package entries before requesting any credential.
+      # Stable and prerelease tags take this same path when configured. A
+      # prerelease package can become public and persist on NuGet while the GitHub Release is still a draft.
+      # The GitHub draft is never published or otherwise changed here.
+      - name: Verify downloaded package identity, metadata, and digest
+        if: steps.nuget-config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-draft.outputs.release-version }}
+          EXPECTED_PACKAGE_SHA256: ${{ needs.prepare-draft.outputs.package-sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A prerelease package can become public and persist on NuGet while the GitHub Release is still a draft.
+          . ./.github/release-tools/Invoke-NativeProcess.ps1
+          . ./.github/release-tools/ReleaseVersion.ps1
+          . ./.github/release-tools/ReleaseArtifacts.ps1
+          . ./.github/release-tools/ReleaseNuGet.ps1
+
+          $report = Test-ReleaseNuGetPackage -PackageDirectory ./artifacts/nuget -Version $env:RELEASE_VERSION -ExpectedSha256 $env:EXPECTED_PACKAGE_SHA256
+          Write-Host "Verified downloaded package '$($report.PackageId)' with normalized version '$($report.NormalizedVersion)' from release version '$($report.NuspecVersion)' and SHA-256 $($report.PackageSha256)."
+          Write-Host "Verified title '$($report.PackageTitle)', authors '$($report.PackageAuthors)', dependency target '$($report.DependencyTargetFramework)', and documentation SHA-256 $($report.PackageDocumentationSha256)."
+          Write-Host 'The package was reverified before authentication. A configured prerelease can become public and persist on NuGet while the GitHub Release is still a draft; this workflow does not publish the draft.'
+
+      # Official NuGet trusted publishing exchanges the job's short-lived OIDC
+      # token for a short-lived API key. Only this configured job can request it.
+      - name: Authenticate to NuGet with OIDC trusted publishing
+        id: nuget-login
+        if: steps.nuget-config.outputs.enabled == 'true'
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USERNAME }}
+
+      # The short-lived login output is exposed only to this step, through the
+      # environment. The helper fixes the HTTPS source, passes the key only to
+      # dotnet, and redacts it from failures. Authentication, network, and
+      # non-duplicate push failures throw and fail this job and the run.
+      - name: Push validated package with short-lived NuGet API key
+        if: steps.nuget-config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          RELEASE_VERSION: ${{ needs.prepare-draft.outputs.release-version }}
+          EXPECTED_PACKAGE_SHA256: ${{ needs.prepare-draft.outputs.package-sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/Invoke-NativeProcess.ps1
+          . ./.github/release-tools/ReleaseVersion.ps1
+          . ./.github/release-tools/ReleaseArtifacts.ps1
+          . ./.github/release-tools/ReleaseNuGet.ps1
+
+          $result = Publish-ReleaseNuGetPackage -PackageDirectory ./artifacts/nuget -Version $env:RELEASE_VERSION -ExpectedSha256 $env:EXPECTED_PACKAGE_SHA256
+          switch ($result.Outcome) {
+              'Pushed' {
+                  Write-Host "Published NuGet package '$($result.PackageId)' normalized version '$($result.NormalizedVersion)' from release version '$($result.ReleaseVersion)'; package SHA-256 $($result.PackageSha256)."
+              }
+              'AlreadyExists' {
+                  Write-Host "NuGet package '$($result.PackageId)' normalized version '$($result.NormalizedVersion)' already exists at nuget.org; the helper emitted a warning and skipped publication. The existing package was not replaced, its contents were not verified against this build, and it is not attributed to another tag. The GitHub draft is unchanged."
+              }
+              default {
+                  throw "Unexpected NuGet publication outcome '$($result.Outcome)'."
+              }
+          }

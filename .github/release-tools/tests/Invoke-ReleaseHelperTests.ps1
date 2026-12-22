@@ -93,8 +93,23 @@ function New-SyntheticArtifactFixture {
     }
     $pluginBytes = [Text.Encoding]::UTF8.GetBytes('synthetic fresh plugin bytes')
     $dataBytes = [Text.Encoding]::UTF8.GetBytes('synthetic declared data bytes')
+    $documentationBytes = [Text.Encoding]::UTF8.GetBytes(@"
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>CustomSettings</name>
+    </assembly>
+    <members>
+        <member name="T:Synthetic.GeneratedDocumentationFixture">
+            <summary>Synthetic generated XML documentation for package contract tests.</summary>
+        </member>
+    </members>
+</doc>
+"@)
     [IO.File]::WriteAllBytes($pluginPath, $pluginBytes)
     [IO.File]::WriteAllBytes($dataPath, $dataBytes)
+    $documentationPath = Join-Path (Split-Path -Parent $pluginPath) 'CustomSettings.xml'
+    [IO.File]::WriteAllBytes($documentationPath, $documentationBytes)
     $runtime = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
     try {
         Write-ZipEntry $runtime 'data/Blasphemous.NewbieEltonLibs.dll' $dataBytes
@@ -111,6 +126,13 @@ function New-SyntheticArtifactFixture {
     <version>$Version</version>
     <title>Custom Settings</title>
     <authors>NewbieElton</authors>
+    <dependencies>
+      <group targetFramework=".NETFramework3.5">
+        <dependency id="Blasphemous.GameLibs" version="4.0.67" exclude="Build,Analyzers" />
+        <dependency id="Blasphemous.ModdingAPI" version="3.0.1" exclude="Build,Analyzers" />
+        <dependency id="Blasphemous.NewbieEltonLibs" version="0.2.1" exclude="Build,Analyzers" />
+      </group>
+    </dependencies>
   </metadata>
 </package>
 "@
@@ -118,12 +140,17 @@ function New-SyntheticArtifactFixture {
     try {
         Write-ZipEntry $package "$Id.nuspec" ([Text.Encoding]::UTF8.GetBytes($nuspec))
         Write-ZipEntry $package 'lib/net35/CustomSettings.dll' $pluginBytes
+        Write-ZipEntry $package 'lib/net35/CustomSettings.xml' $documentationBytes
+        Write-ZipEntry $package '_rels/.rels' ([Text.Encoding]::UTF8.GetBytes('<Relationships />'))
+        Write-ZipEntry $package '[Content_Types].xml' ([Text.Encoding]::UTF8.GetBytes('<Types />'))
+        Write-ZipEntry $package 'package/services/metadata/core-properties/nuget.psmdcp' ([Text.Encoding]::UTF8.GetBytes('<coreProperties />'))
     } finally {
         $package.Dispose()
     }
     [pscustomobject]@{
         Root = $root
         PluginPath = $pluginPath
+        DocumentationPath = $documentationPath
         DataPath = $dataPath
         ZipPath = $zipPath
         PackageDirectory = $packageDirectory
@@ -139,6 +166,7 @@ function Copy-ArtifactFixture {
     [pscustomobject]@{
         Root = $copy
         PluginPath = Join-Path $copy 'Blasphemous.CustomSettings/bin/Release/CustomSettings.dll'
+        DocumentationPath = Join-Path $copy 'Blasphemous.CustomSettings/bin/Release/CustomSettings.xml'
         DataPath = Join-Path $copy 'restored/Blasphemous.NewbieEltonLibs.dll'
         ZipPath = Join-Path $copy 'publish/CustomSettings.zip'
         PackageDirectory = Join-Path $copy 'artifacts/release/package'
@@ -397,6 +425,7 @@ try {
     Assert-Equal 'Blasphemous.CustomSettings' $report.PackageId 'reports package identity'
     Assert-Equal '1.2.3+build.1848' $report.NuspecVersion 'nuspec retains raw release version including metadata'
     Assert-Equal $report.PluginSha256 $report.PackagePluginSha256 'package carries the freshly built plugin bytes'
+    Assert-Equal (Get-ReleaseFileSha256 -LiteralPath $good.DocumentationPath) $report.PackageDocumentationSha256 'package carries the freshly generated XML documentation bytes'
     Assert-Equal 'data/Blasphemous.NewbieEltonLibs.dll,plugins/CustomSettings.dll' ($report.ZipEntries -join ',') 'runtime ZIP has exactly plugin and declared data'
 
     $bad = Copy-ArtifactFixture $good $artifactParent
@@ -424,6 +453,35 @@ try {
     Assert-Throws { Test-ReleaseArtifacts -ProjectRoot $wrong.Root -Version '1.2.3+build.1848' -RestoredDataDll $wrong.DataPath } 'package filename|Expected' 'NuGet-normalized filename is checked'
     $wrong = New-SyntheticArtifactFixture -Parent $bad -Version '1.2.3' -PackageVersion '1.2.3'
     Assert-Throws { Test-ReleaseArtifacts -ProjectRoot $wrong.Root -Version '1.2.3+build.1848' -RestoredDataDll $wrong.DataPath } 'nuspec|version' 'raw release version must reach nuspec'
+
+    $bad = Copy-ArtifactFixture $good $artifactParent
+    [IO.File]::WriteAllText($bad.DocumentationPath, '<doc><assembly><name>CustomSettings</name></assembly><members><member name="T:Changed.Docs" /></members></doc>')
+    Assert-Throws { Test-ReleaseArtifacts -ProjectRoot $bad.Root -Version '1.2.3+build.1848' -RestoredDataDll $bad.DataPath } 'generated XML documentation' 'packed XML documentation must equal the freshly generated file'
+
+    $bad = Copy-ArtifactFixture $good $artifactParent
+    $archive = [IO.Compression.ZipFile]::Open($bad.PackagePath, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $archive.GetEntry('lib/net35/CustomSettings.xml').Delete()
+    } finally { $archive.Dispose() }
+    Assert-Throws { Test-ReleaseArtifacts -ProjectRoot $bad.Root -Version '1.2.3+build.1848' -RestoredDataDll $bad.DataPath } 'CustomSettings\.xml|XML documentation' 'package must carry generated CustomSettings.xml documentation'
+
+    $bad = Copy-ArtifactFixture $good $artifactParent
+    $archive = [IO.Compression.ZipFile]::Open($bad.PackagePath, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        Write-ZipEntry $archive 'lib/net35/Blasphemous.CustomSettings.Tests.dll' ([byte[]](1, 2, 3))
+    } finally { $archive.Dispose() }
+    Assert-Throws { Test-ReleaseArtifacts -ProjectRoot $bad.Root -Version '1.2.3+build.1848' -RestoredDataDll $bad.DataPath } 'Unexpected package entries' 'package rejects test assemblies and any other unexpected entry'
+
+    $bad = Copy-ArtifactFixture $good $artifactParent
+    $archive = [IO.Compression.ZipFile]::Open($bad.PackagePath, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $entry = $archive.GetEntry('Blasphemous.CustomSettings.nuspec')
+        $reader = [IO.StreamReader]::new($entry.Open(), [Text.Encoding]::UTF8)
+        try { $nuspecText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $entry.Delete()
+        Write-ZipEntry $archive 'Blasphemous.CustomSettings.nuspec' ([Text.Encoding]::UTF8.GetBytes(($nuspecText -replace 'version="3\.0\.1"', 'version="9.9.9"')))
+    } finally { $archive.Dispose() }
+    Assert-Throws { Test-ReleaseArtifacts -ProjectRoot $bad.Root -Version '1.2.3+build.1848' -RestoredDataDll $bad.DataPath } 'Blasphemous\.ModdingAPI' 'package dependency metadata must match the established contract'
 
     Write-Host '[DraftRelease] GitHub REST and GraphQL response parsing'
     $ok = ConvertFrom-GhIncludedResponse -StandardOutput ((New-GhHttpResponse 200 'OK' (New-GhRelease -Tag 'v1.2.3' -Draft $false)).StdOut) -ExitCode 0
@@ -806,16 +864,29 @@ try {
     Assert-Match $workflow '(?m)^on:\r?\n\s+push:\r?\n\s+tags:\r?\n\s+-\s+[''"]\*\*[''"]\s*$' 'only wildcard tag pushes trigger'
     Assert-True ($workflow -notmatch '(?m)^\s+(branches|branches-ignore|paths|paths-ignore|workflow_dispatch|schedule|pull_request|workflow_run):') 'no branch, path, manual, or other triggers'
     Assert-Match $workflow '(?ms)^permissions:\r?\n\s+contents:\s+read\s*$.*?^jobs:' 'top-level default is contents read'
+    Assert-Equal 2 ([regex]::Matches($workflow, '(?m)^\s+[a-z-]+:\s+write\s*$').Count) 'release workflow has exactly two write scopes: draft contents and NuGet OIDC'
     Assert-Equal 1 ([regex]::Matches($workflow, '(?m)^\s+contents:\s+write\s*$').Count) 'only one job-level contents write grant'
-    Assert-Match $workflow '(?ms)^\s+permissions:\r?\n\s+contents:\s+write\s*$' 'job that prepares the draft receives contents write'
-    foreach ($forbidden in @('id-token', 'packages:\s*write', 'NUGET_API_KEY', 'secrets\.', 'dotnet nuget', 'nuget push', 'continue-on-error', 'gh release edit', 'gh release delete', '--prerelease', '--latest', 'upload-artifact', 'actions/create-release')) {
+    Assert-Equal 1 ([regex]::Matches($workflow, '(?m)^\s+id-token:\s+write\s*$').Count) 'only one job-level id-token write grant'
+    foreach ($forbidden in @('packages:\s*write', 'continue-on-error', 'gh release edit', 'gh release delete', '--prerelease', '--latest', 'actions/create-release', '--api-key', 'secrets\.NUGET_API_KEY', 'secrets\.NUGET_TOKEN', 'secrets\.NUGET_PASSWORD', 'dotnet nuget', 'nuget push', '--allow-insecure-connections')) {
         Assert-True ($workflow -notmatch $forbidden) "workflow does not contain $forbidden"
     }
+    $jobsSection = [regex]::Match($workflow, '(?ms)^jobs:\r?\n(?<jobs>.*)\z').Groups['jobs'].Value
+    $jobMatches = [regex]::Matches($jobsSection, '(?ms)^  (?<name>[a-z0-9-]+):\r?\n(?<body>.*?)(?=^  [a-z0-9-]+:\r?\n|\z)')
+    $jobs = @{}
+    foreach ($jobMatch in $jobMatches) {
+        $jobs[$jobMatch.Groups['name'].Value] = $jobMatch.Value
+    }
+    Assert-Equal 'prepare-draft,publish-nuget' (($jobs.Keys | Sort-Object) -join ',') 'release workflow has distinct draft-preparation and authenticated-publication jobs'
+    $prepareJob = $jobs['prepare-draft']
+    $publishJob = $jobs['publish-nuget']
+    Assert-Match $prepareJob '(?m)^    permissions:\r?\n      contents:\s+write\s*$' 'job that prepares the draft receives only the contents write scope'
+    Assert-True ($prepareJob -notmatch 'id-token|secrets\.|NUGET_|NuGet/login|dotnet nuget|nuget push') 'draft preparation and build job has no OIDC authority, configuration secret, or NuGet publication command'
     Assert-Match $workflow 'git.*fetch|ReleaseAncestry' 'workflow performs an explicit fresh ancestry check'
     Assert-Match $workflow 'fetch-depth:\s*0' 'checkout has full history'
-    Assert-Match $workflow 'persist-credentials:\s*false' 'checkout does not persist the write token'
-    Assert-Match $workflow '(?m)^\s+uses:\s+actions/checkout@v7\s*$' 'checkout uses the maintained template-baseline major version'
+    Assert-Equal 2 ([regex]::Matches($workflow, '(?m)^\s+persist-credentials:\s+false\s*$').Count) 'neither checkout persists credentials'
+    Assert-Equal 2 ([regex]::Matches($workflow, '(?m)^\s+uses:\s+actions/checkout@v7\s*$').Count) 'both checkouts use the maintained template-baseline major version'
     Assert-Match $workflow '(?m)^\s+uses:\s+actions/setup-dotnet@v6\s*$' 'setup-dotnet uses the maintained template-baseline major version'
+    Assert-Equal 2 ([regex]::Matches($workflow, '(?m)^\s+uses:\s+actions/setup-dotnet@v6\s*$').Count) 'both build and publish jobs pin the maintained setup-dotnet major version'
     Assert-True ($workflow -notmatch 'uses:\s*actions/(checkout|setup-dotnet)@v4\b') 'workflow does not retain the superseded v4 actions'
     Assert-Equal 1 ([regex]::Matches($workflow, '(?m)^\s+GH_TOKEN:\s+\$\{\{\s*github\.token\s+\}\}\s*$').Count) 'short-lived github.token is scoped to one step'
     $jobHeader = ($workflow -split '(?m)^\s+steps:\s*$', 2)[0]
@@ -842,6 +913,84 @@ try {
     $githubEffectIndex = $workflow.IndexOf('$result = Sync-DraftRelease')
     Assert-True ($metadataVerificationIndex -gt $artifactVerificationIndex -and $metadataVerificationIndex -lt $revalidationIndex) 'metadata provenance is checked after artifact checks and before final ancestry revalidation'
     Assert-True ($revalidationIndex -gt $artifactVerificationIndex -and $revalidationIndex -lt $githubEffectIndex) 'ancestry is freshly revalidated after local verification and immediately before the only GitHub effect'
+
+    Assert-Match $prepareJob '(?ms)^    outputs:\r?\n      release-version:\s+\$\{\{\s*steps\.release\.outputs\.version\s*\}\}\r?\n      package-sha256:\s+\$\{\{\s*steps\.verify-artifacts\.outputs\.package-sha256\s*\}\}\s*$' 'draft job exports the tag-derived version and verified nupkg digest for publication'
+    Assert-Match $prepareJob '(?m)^\s+id:\s+release\s*$' 'validated metadata step exposes its tag-derived version output'
+    Assert-Match $prepareJob '(?m)^\s+id:\s+verify-artifacts\s*$' 'artifact verification step exposes its nupkg digest output'
+    Assert-Match $prepareJob '\$metadata = Resolve-ReleaseMetadata' 'version output comes from tag validation'
+    Assert-Match $prepareJob '"version=\$\(\$metadata\.Version\)" \| Out-File -FilePath \$env:GITHUB_OUTPUT' 'job output receives only validated tag-derived version text'
+    Assert-Match $prepareJob '\$report = Test-ReleaseArtifacts' 'artifact verification report is retained for output'
+    Assert-Match $prepareJob '"package-sha256=\$\(\$report\.PackageSha256\)" \| Out-File -FilePath \$env:GITHUB_OUTPUT' 'job output receives the digest computed after package verification'
+    Assert-Equal 1 ([regex]::Matches($workflow, '(?m)^\s+uses:\s+actions/upload-artifact@v7\s*$').Count) 'only one artifact upload exists'
+    Assert-Equal 1 ([regex]::Matches($workflow, '(?m)^\s+uses:\s+actions/download-artifact@v8\s*$').Count) 'only one artifact download exists'
+    Assert-Match $prepareJob '(?ms)uses:\s+actions/upload-artifact@v7\s*\r?\n\s+with:\s*\r?\n\s+name:\s+nuget-package\s*\r?\n\s+path:\s+artifacts/release/package/\*\.nupkg\s*\r?\n\s+if-no-files-found:\s+error\s*\r?\n\s+retention-days:\s+1\s*\r?\n\s+overwrite:\s+true\s*$' 'artifact transfer carries only the verified nupkg with fail-closed upload and one-day retention'
+    $uploadIndex = $prepareJob.IndexOf('uses: actions/upload-artifact@v7')
+    Assert-True ($uploadIndex -gt $githubEffectIndex) 'nupkg is offered to the publisher only after draft preparation succeeds'
+    Assert-True ($workflow.IndexOf('  publish-nuget:') -gt $workflow.IndexOf('  prepare-draft:')) 'publication is ordered after the complete draft job'
+
+    Assert-Match $publishJob '(?m)^    needs:\s+prepare-draft\s*$' 'publisher runs only after successful draft preparation'
+    Assert-Match $publishJob '(?ms)^    permissions:\r?\n      contents:\s+read\r?\n      id-token:\s+write\s*$' 'only the publishing job gets OIDC authority with read-only repository contents'
+    Assert-True ($publishJob -notmatch 'GH_TOKEN|github\.token|contents:\s*write|packages:\s*write|Sync-DraftRelease|gh release|--draft|--prerelease|dotnet (restore|build|test|pack)') 'publisher never rebuilds, republishes GitHub state, or receives repository write authority'
+    Assert-Equal 4 ([regex]::Matches($publishJob, '(?m)^\s+if:\s+steps\.nuget-config\.outputs\.enabled == ''true''\s*$').Count) 'only artifact download, validation, login, and push are gated on configured username'
+    Assert-Equal 4 ([regex]::Matches($publishJob, '(?m)^\s+if:').Count) 'publisher has no unconditional, always(), or failure() step overrides'
+    Assert-True ($publishJob -notmatch 'always\(\)|failure\(\)|cancelled\(\)|contains\s*\(') 'publisher steps cannot run on failure or branch on prerelease state'
+    $publishSteps = @{}
+    foreach ($stepMatch in [regex]::Matches($publishJob, '(?ms)^      - name:\s*(?<name>[^\r\n]+)\r?\n(?<body>.*?)(?=^      - name:|\z)')) {
+        $publishSteps[$stepMatch.Groups['name'].Value] = $stepMatch.Value
+    }
+    Assert-Equal 7 $publishSteps.Count 'publisher consists only of tooling checkout, pinned SDK setup, configuration gate, artifact handling, validation, login, and push'
+
+    $checkoutStep = $publishSteps['Check out release tooling without persisted credentials']
+    Assert-Match $checkoutStep '(?ms)uses:\s+actions/checkout@v7\s*\r?\n\s+with:\s*\r?\n\s+persist-credentials:\s+false\s*$' 'publisher checks out only the tagged tooling without persisting credentials'
+    $setupStep = $publishSteps['Set up .NET 10 SDK for the NuGet client']
+    Assert-Match $setupStep '(?m)^\s+uses:\s+actions/setup-dotnet@v6\s*$' 'publisher pins the maintained official setup-dotnet action'
+    Assert-Match $setupStep '(?m)^\s+dotnet-version:\s+10\.0\.x\s*$' 'publisher pins the maintained .NET 10 SDK family for NuGet client output'
+    Assert-True ($setupStep -notmatch 'secrets\.|github\.token|NUGET_|id-token|contents:\s*write') 'publisher SDK setup receives no credentials or authority beyond job defaults'
+    Assert-True ($publishJob.IndexOf('uses: actions/setup-dotnet@v6') -gt $publishJob.IndexOf('uses: actions/checkout@v7') -and $publishJob.IndexOf('uses: actions/setup-dotnet@v6') -lt $publishJob.IndexOf('id: nuget-config')) 'publisher sets up its pinned SDK before the configuration gate and any credential use'
+    $configStep = $publishSteps['Check optional NuGet configuration']
+    Assert-True ($configStep -notmatch '^\s+if:' -or $configStep -notmatch '(?m)^\s+if:') 'configuration check always runs after successful draft preparation so it can warn when absent'
+    Assert-Match $configStep '(?m)^\s+id:\s+nuget-config\s*$' 'configuration check exposes a step output'
+    Assert-Match $configStep 'NUGET_USERNAME:\s+\$\{\{\s*secrets\.NUGET_USERNAME\s*\}\}' 'configuration gate reads only the repository NuGet username setting'
+    Assert-True ($configStep -notmatch 'Write-Host|Write-Output|echo|NUGET_API_KEY') 'configuration check neither prints the username nor touches API key material'
+    Assert-Match $configStep '\$configuration = Resolve-ReleaseNuGetConfiguration -UserName \$env:NUGET_USERNAME' 'configuration gate delegates absence and presence handling to the tested helper'
+    Assert-Match $configStep '"enabled=\$\(\$configuration\.Enabled\.ToString\(\)\.ToLowerInvariant\(\)\)" \| Out-File -FilePath \$env:GITHUB_OUTPUT' 'configuration gate publishes only a boolean enabled flag'
+
+    $downloadStep = $publishSteps['Download validated NuGet package artifact']
+    Assert-Match $downloadStep '(?m)^\s+if:\s+steps\.nuget-config\.outputs\.enabled == ''true''\s*$' 'artifact download is skipped without configured username'
+    Assert-Match $downloadStep '(?ms)uses:\s+actions/download-artifact@v8\s*\r?\n\s+with:\s*\r?\n\s+name:\s+nuget-package\s*\r?\n\s+path:\s+artifacts/nuget\s*$' 'publisher downloads only the same-run verified nupkg artifact'
+    Assert-True ($downloadStep -notmatch 'github-token|repository:|run-id:|pattern:|path:\s*\*') 'artifact download cannot cross runs, workflows, or repositories'
+
+    $validateStep = $publishSteps['Verify downloaded package identity, metadata, and digest']
+    Assert-Match $validateStep '(?m)^\s+if:\s+steps\.nuget-config\.outputs\.enabled == ''true''\s*$' 'package validation is skipped without configured username'
+    Assert-Match $validateStep 'RELEASE_VERSION:\s+\$\{\{\s*needs\.prepare-draft\.outputs\.release-version\s*\}\}' 'publisher validates against the version exported by the draft job'
+    Assert-Match $validateStep 'EXPECTED_PACKAGE_SHA256:\s+\$\{\{\s*needs\.prepare-draft\.outputs\.package-sha256\s*\}\}' 'publisher validates against the digest exported by the draft job'
+    Assert-Match $validateStep '\$report = Test-ReleaseNuGetPackage -PackageDirectory \./artifacts/nuget -Version \$env:RELEASE_VERSION -ExpectedSha256 \$env:EXPECTED_PACKAGE_SHA256' 'publisher validates artifact filename, identity, XML docs, dependencies, and digest before login'
+    Assert-Match $validateStep 'prerelease package can become public and persist on NuGet while the GitHub Release is still a draft' 'workflow documents that a published prerelease NuGet package can be public while GitHub remains a draft'
+    Assert-True ($validateStep -notmatch 'secrets\.|NuGet/login|dotnet nuget|--api-key') 'pre-login package validation uses no credentials'
+
+    $loginStep = $publishSteps['Authenticate to NuGet with OIDC trusted publishing']
+    Assert-Match $loginStep '(?m)^\s+id:\s+nuget-login\s*$' 'trusted-publishing login has a step id for its short-lived output'
+    Assert-Match $loginStep '(?m)^\s+if:\s+steps\.nuget-config\.outputs\.enabled == ''true''\s*$' 'OIDC login is skipped when username is absent'
+    Assert-Match $loginStep '(?ms)uses:\s+NuGet/login@v1\s*\r?\n\s+with:\s*\r?\n\s+user:\s+\$\{\{\s*secrets\.NUGET_USERNAME\s*\}\}\s*$' 'official NuGet OIDC login receives only the configured username'
+    Assert-Equal 1 ([regex]::Matches($workflow, 'uses:\s+NuGet/login@v1\s*$', 'Multiline').Count) 'only the dedicated publishing job invokes NuGet OIDC login'
+
+    $pushStep = $publishSteps['Push validated package with short-lived NuGet API key']
+    Assert-Match $pushStep '(?m)^\s+if:\s+steps\.nuget-config\.outputs\.enabled == ''true''\s*$' 'push is skipped when username is absent'
+    Assert-Match $pushStep '(?m)^\s+NUGET_API_KEY:\s+\$\{\{\s*steps\.nuget-login\.outputs\.NUGET_API_KEY\s*\}\}\s*$' 'only the push step receives the short-lived login output, through the environment'
+    Assert-Equal 2 ([regex]::Matches($workflow, 'NUGET_API_KEY').Count) 'short-lived API key name appears only as the environment key and its sole login-output mapping in the workflow'
+    Assert-True ($pushStep -notmatch 'secrets\.|--api-key|--allow-insecure-connections|nuget\.org/v3/index\.json' ) 'push step neither reads a stored key, passes command-line credentials, nor chooses an insecure or alternate source in YAML'
+    Assert-Match $pushStep '\$result = Publish-ReleaseNuGetPackage -PackageDirectory \./artifacts/nuget -Version \$env:RELEASE_VERSION -ExpectedSha256 \$env:EXPECTED_PACKAGE_SHA256' 'push revalidates the same artifact and delegates concise outcome handling to the helper'
+    Assert-Match $pushStep 'switch \(\$result\.Outcome\)' 'workflow distinguishes helper outcomes explicitly'
+    Assert-Match $pushStep "'Pushed'" 'only the observed pushed outcome is reported as a successful push'
+    Assert-Match $pushStep "'AlreadyExists'" 'occupied normalized version has its own warning-and-skip branch'
+    Assert-Equal 2 ([regex]::Matches($publishJob, 'secrets\.NUGET_USERNAME').Count) 'the username secret is exposed only to the configuration check and official login action'
+    Assert-True ($publishJob -notmatch 'Write-(Host|Output|Warning)[^\r\n]*(NUGET_USERNAME|NUGET_API_KEY|secrets\.)') 'publisher never logs a configuration or authentication value'
+
+    $validationPath = Join-Path $repositoryRoot '.github/workflows/validation.yml'
+    $validation = Get-Content -LiteralPath $validationPath -Raw
+    Assert-Match $validation '(?ms)^permissions:\r?\n\s+contents:\s+read\s*$.*?^jobs:' 'ordinary validation retains read-only top-level default'
+    Assert-True ($validation -notmatch '(?m)^\s{4}permissions:') 'ordinary validation grants no job-level write or OIDC permissions'
+    Assert-True ($validation -notmatch '(?i)id-token|secrets\.|NUGET_|NuGet/login|upload-artifact|continue-on-error|:\s*write\b') 'ordinary validation retains no secrets, publication actions, artifact handoff, or write scopes'
 
     Write-Host "PASS: $script:assertions assertions."
 } finally {
