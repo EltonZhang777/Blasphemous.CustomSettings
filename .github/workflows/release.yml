@@ -90,6 +90,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/ReleaseVersion.ps1
           . ./.github/release-tools/ReleaseArtifacts.ps1
 
           $report = Test-ReleaseArtifacts -ProjectRoot (Get-Location).Path -Version $env:RELEASE_VERSION

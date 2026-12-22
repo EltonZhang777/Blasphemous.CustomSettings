@@ -861,6 +861,45 @@ try {
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $repositoryRoot '.github/workflows/build.yml'))) 'legacy monolith build workflow is retired'
     Assert-True (Test-Path -LiteralPath $workflowPath -PathType Leaf) 'release workflow exists'
     $workflow = Get-Content -LiteralPath $workflowPath -Raw
+    # This suite loads every helper into its own process, so exercising the
+    # loaded functions cannot reveal a missing dot-source in the workflow.
+    # Run the verify step's literal dot-sources in a fresh pwsh against its
+    # normal Test-ReleaseArtifacts path and a synthetic artifact layout.
+    $verifyStepMatch = [regex]::Match($workflow, '(?ms)^      - name: Verify fresh runtime ZIP and explicit package\r?\n(?<step>.*?)(?=^      - name:|\z)')
+    if (-not $verifyStepMatch.Success) { throw 'Could not locate the verify-artifacts step in the release workflow.' }
+    $verifyRunMatch = [regex]::Match($verifyStepMatch.Groups['step'].Value, '(?ms)^        run: \|\r?\n(?<run>.*)\z')
+    if (-not $verifyRunMatch.Success) { throw 'Could not locate the verify-artifacts pwsh run block.' }
+    $verifyRunLines = foreach ($line in ($verifyRunMatch.Groups['run'].Value -split '\r?\n')) {
+        if ($line -eq '') { '' } elseif ($line.StartsWith('          ')) { $line.Substring(10) } else { throw "Unexpected verify-artifacts run indentation: $line" }
+    }
+    $verifyTokens = $null
+    $verifyErrors = $null
+    $verifyAst = [System.Management.Automation.Language.Parser]::ParseInput(($verifyRunLines -join "`n"), [ref]$verifyTokens, [ref]$verifyErrors)
+    if ($verifyErrors.Count -gt 0) { throw "Could not parse the as-written verify-artifacts run block: $($verifyErrors[0].Message)" }
+    $verifyDotSources = @($verifyAst.FindAll({
+        $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+        $args[0].InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot
+    }, $true) | ForEach-Object { $_.Extent.Text })
+    Assert-True ($verifyDotSources.Count -gt 0) 'as-written verify step contains PowerShell dot-source commands to exercise'
+    $verifyFixture = New-SyntheticArtifactFixture -Parent $testTemp
+    $fixtureTools = Join-Path $verifyFixture.Root '.github/release-tools'
+    [void][IO.Directory]::CreateDirectory($fixtureTools)
+    Get-ChildItem -LiteralPath $releaseDirectory -Filter '*.ps1' -File | Copy-Item -Destination $fixtureTools
+    $verifyProbePath = Join-Path $verifyFixture.Root 'invoke-as-written-verify.ps1'
+    $verifyProbeLines = [Collections.Generic.List[string]]::new()
+    $verifyProbeLines.Add('$ErrorActionPreference = ''Stop''')
+    $verifyProbeLines.Add('Set-Location -LiteralPath $PSScriptRoot')
+    $verifyProbeLines.Add('$env:RELEASE_VERSION = ''1.2.3+build.1848''')
+    foreach ($dotSource in $verifyDotSources) { $verifyProbeLines.Add($dotSource) }
+    $verifyProbeLines.Add('$report = Test-ReleaseArtifacts -ProjectRoot (Get-Location).Path -Version $env:RELEASE_VERSION -RestoredDataDll (Join-Path $PSScriptRoot ''restored/Blasphemous.NewbieEltonLibs.dll'')')
+    $verifyProbeLines.Add('[Console]::Out.WriteLine("AS_WRITTEN_VERIFY_REPORT zip=$($report.RuntimeZipSha256) package=$($report.PackageSha256)")')
+    [IO.File]::WriteAllText($verifyProbePath, (($verifyProbeLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+    $verifyProbe = Invoke-NativeProcess -FilePath (Get-Process -Id $PID).Path -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $verifyProbePath)
+    if ($verifyProbe.ExitCode -ne 0) {
+        throw "Fresh pwsh failed using the verify step's as-written dot-sources (exit $($verifyProbe.ExitCode)).`nSTDOUT: $($verifyProbe.StdOut)`nSTDERR: $($verifyProbe.StdErr)"
+    }
+    Assert-Equal 0 $verifyProbe.ExitCode 'fresh pwsh runs Test-ReleaseArtifacts using only the verify step as-written dot-sources'
+    Assert-Match $verifyProbe.StdOut 'AS_WRITTEN_VERIFY_REPORT zip=[0-9a-f]{64} package=[0-9a-f]{64}' 'fresh pwsh reports verified runtime ZIP and explicit package digests through the normal Test-ReleaseArtifacts path'
     Assert-Match $workflow '(?m)^on:\r?\n\s+push:\r?\n\s+tags:\r?\n\s+-\s+[''"]\*\*[''"]\s*$' 'only wildcard tag pushes trigger'
     Assert-True ($workflow -notmatch '(?m)^\s+(branches|branches-ignore|paths|paths-ignore|workflow_dispatch|schedule|pull_request|workflow_run):') 'no branch, path, manual, or other triggers'
     Assert-Match $workflow '(?ms)^permissions:\r?\n\s+contents:\s+read\s*$.*?^jobs:' 'top-level default is contents read'
