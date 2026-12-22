@@ -321,16 +321,10 @@ internal static class SettingsMenuInjector
         // Clear it before creating the current scene's instance.
         option.RuntimeUI = null;
 
-        // Diagnostic: where did we resolve the game selection to?
-        ModLogExtensions.DebugIfDebugBuild($"DIAG selection.name=`{selection.name}` parent=`{(selection.parent != null ? selection.parent.name : "null")}` childCount={selection.childCount} active={selection.gameObject.activeInHierarchy}");
-
         // Clone the template option
         GameObject clone = Object.Instantiate(template, selection);
         clone.name = $"ModOption {option.Id}";
         DisableLocalization(clone);
-
-        // Diagnostic: where did the clone land, and is it visible?
-        ModLogExtensions.DebugIfDebugBuild($"DIAG injected clone.name=`{clone.name}` parent=`{(clone.transform.parent != null ? clone.transform.parent.name : "null")}` activeSelf={clone.activeSelf} activeInHierarchy={clone.activeInHierarchy} localPos={clone.transform.localPosition} selection.childCount={selection.childCount}");
 
         // Use the registered type's vanilla value text where possible; text action options may not need one.
         EventsButton button = clone.GetComponentsInChildren<EventsButton>(true).FirstOrDefault();
@@ -342,10 +336,13 @@ internal static class SettingsMenuInjector
         GameObject valueClone = null;
         if (valueTemplate != null)
         {
+            Vector3 valueWorldPosition = valueTemplate.transform.position;
             valueClone = Object.Instantiate(valueTemplate.gameObject);
             valueClone.name = $"ModOption {option.Id} Value";
             DisableLocalization(valueClone);
-            valueClone.transform.SetParent(clone.transform, true);
+            // Right-side values are rendered outside Selection; keeping them under the row clips them.
+            valueClone.transform.SetParent(selection.parent, true);
+            valueClone.transform.position = valueWorldPosition;
             valueText = valueClone.GetComponent<Text>();
         }
         if (valueText == null)
@@ -400,11 +397,6 @@ internal static class SettingsMenuInjector
             LayoutRebuilder.ForceRebuildLayoutImmediate(selection as RectTransform);
         }
 
-        // Diagnostic: inspect the layout setup and where the clone ends up.
-        Transform controls = selection.childCount >= 4 ? selection.GetChild(3) : null;
-        static string posOf(Transform t) => t == null ? "n/a" : $"anchored={t.GetComponent<RectTransform>()?.anchoredPosition} local={t.localPosition}";
-        ModLogExtensions.DebugIfDebugBuild($"DIAG vlg.enabled={(vlg != null && vlg.enabled)} controls({(controls != null ? controls.name : "null")}) pos={posOf(controls)} childCount={selection.childCount}");
-        ModLogExtensions.DebugIfDebugBuild($"DIAG post-layout clone.name=`{clone.name}` localPos={clone.transform.localPosition} anchoredPos={(clone.transform as RectTransform)?.anchoredPosition} sibling={clone.transform.GetSiblingIndex()}/{selection.childCount} activeInHierarchy={clone.activeInHierarchy}");
         if (valueClone != null)
         {
             Vector3 valuePosition = valueClone.transform.position;
