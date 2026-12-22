@@ -1,0 +1,156 @@
+name: Release notification
+
+on:
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+jobs:
+  discord:
+    name: Notify Discord about published release
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    if: github.event_name == 'release' && github.event.action == 'published' && github.event.release.draft == false && github.event.release.prerelease == false
+    steps:
+      - name: Send published stable release notification
+        shell: pwsh
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          RELEASE_ACTION: ${{ github.event.action }}
+          RELEASE_DRAFT: ${{ github.event.release.draft }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          function Stop-Notification {
+              param([string]$Message)
+              throw "Discord notification failed: $Message"
+          }
+
+          try {
+              # The job condition already gates eligibility; fail closed if that gate is bypassed.
+              if (
+                  $env:GITHUB_EVENT_NAME -cne 'release' -or
+                  $env:RELEASE_ACTION -cne 'published'
+              ) {
+                  throw 'Discord notification refused: only a published release event is eligible; no request was sent.'
+              }
+              if ($env:RELEASE_DRAFT -cne 'false' -or $env:RELEASE_PRERELEASE -cne 'false') {
+                  throw 'Discord notification refused: drafts and prereleases are not eligible; no request was sent.'
+              }
+
+              $webhookUrl = $env:WEBHOOK_URL
+              if ([string]::IsNullOrWhiteSpace($webhookUrl)) {
+                  Write-Host '::warning title=Discord notification skipped::WEBHOOK_URL is not configured or is blank. Skipping the Discord notification integration; no HTTP request was made.'
+                  return
+              }
+
+              if ($webhookUrl -match '\s' -or $webhookUrl -match '[\x00-\x1F\x7F]') {
+                  Stop-Notification 'WEBHOOK_URL must be an absolute HTTPS URL without whitespace; no request was sent.'
+              }
+              $webhookUri = $null
+              if (
+                  -not [Uri]::TryCreate($webhookUrl, [UriKind]::Absolute, [ref]$webhookUri) -or
+                  $webhookUri.Scheme -cne 'https' -or
+                  [string]::IsNullOrWhiteSpace($webhookUri.Host) -or
+                  -not [string]::IsNullOrEmpty($webhookUri.UserInfo)
+              ) {
+                  Stop-Notification 'WEBHOOK_URL must be an absolute HTTPS URL without embedded credentials; no request was sent.'
+              }
+
+              $releaseName = $env:RELEASE_NAME
+              if ([string]::IsNullOrWhiteSpace($releaseName)) {
+                  Stop-Notification 'the published release name is missing; no request was sent.'
+              }
+              $releaseUrl = $env:RELEASE_URL
+              if ([string]::IsNullOrWhiteSpace($releaseUrl) -or $releaseUrl -match '\s' -or $releaseUrl -match '[\x00-\x1F\x7F]') {
+                  Stop-Notification 'the published release URL is missing or invalid; no request was sent.'
+              }
+              $releaseUri = $null
+              if (
+                  -not [Uri]::TryCreate($releaseUrl, [UriKind]::Absolute, [ref]$releaseUri) -or
+                  $releaseUri.Scheme -cne 'https' -or
+                  [string]::IsNullOrWhiteSpace($releaseUri.Host) -or
+                  -not [string]::IsNullOrEmpty($releaseUri.UserInfo)
+              ) {
+                  Stop-Notification 'the published release URL must be an absolute HTTPS URL; no request was sent.'
+              }
+
+              $payload = [ordered]@{
+                  content = "$releaseName`n$($releaseUri.AbsoluteUri)"
+                  allowed_mentions = [ordered]@{
+                      parse = @()
+                  }
+              } | ConvertTo-Json -Depth 4 -Compress
+
+              $payloadPath = Join-Path ([IO.Path]::GetTempPath()) ('dsh-discord-notification-' + [Guid]::NewGuid().ToString('N') + '.json')
+              try {
+                  [IO.File]::WriteAllText($payloadPath, $payload, [Text.UTF8Encoding]::new($false))
+                  $curlConfig = 'url = "' + $webhookUri.AbsoluteUri.Replace('\', '\\').Replace('"', '\"') + '"'
+                  # --disable must stay first so an ambient curlrc cannot add options or redirects.
+                  $curlArguments = @(
+                      '--disable',
+                      '--config', '-',
+                      '--proto', '=https',
+                      '--globoff',
+                      '--silent',
+                      '--fail',
+                      '--request', 'POST',
+                      '--header', 'Content-Type: application/json',
+                      '--data-binary', "@$payloadPath",
+                      '--output', 'NUL',
+                      '--write-out', '%{http_code}',
+                      '--connect-timeout', '10',
+                      '--max-time', '30'
+                  )
+                  $statusOutput = $null
+                  try {
+                      $statusOutput = $curlConfig | & curl.exe @curlArguments 2>$null
+                      $transportExitCode = $LASTEXITCODE
+                  }
+                  catch {
+                      throw 'Discord notification failed: the HTTP transport could not be started; the message was not delivered.'
+                  }
+                  if ($null -eq $transportExitCode) {
+                      throw 'Discord notification failed: the HTTP transport returned no exit code; the message was not delivered.'
+                  }
+                  $transportExitCode = [int]$transportExitCode
+                  $statusText = (@($statusOutput | ForEach-Object { [string]$_ }) -join "`n").Trim()
+                  $statusCode = $null
+                  if ($statusText -cmatch '^[1-5][0-9]{2}$') {
+                      $statusCode = [int]$statusText
+                  }
+                  if ($transportExitCode -ne 0) {
+                      if ($null -ne $statusCode) {
+                          throw "Discord notification failed: webhook returned HTTP $statusCode (curl exit code $transportExitCode); the message was not delivered."
+                      }
+                      throw "Discord notification failed: HTTP transport error (curl exit code $transportExitCode); the message was not delivered."
+                  }
+                  if ($null -eq $statusCode) {
+                      throw 'Discord notification failed: the HTTP transport returned no valid HTTP status; delivery was not confirmed.'
+                  }
+                  if ($statusCode -lt 200 -or $statusCode -gt 299) {
+                      throw "Discord notification failed: webhook returned HTTP $statusCode; the message was not delivered."
+                  }
+                  Write-Host "Discord notification sent (HTTP $statusCode)."
+              }
+              finally {
+                  Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue
+              }
+          }
+          catch {
+              # Only allowlisted diagnostics leave this script; raw errors, transport output, and secrets never do.
+              $safeMessage = [string]$_.Exception.Message
+              if ($safeMessage.StartsWith('Discord notification failed:') -or $safeMessage.StartsWith('Discord notification refused:')) {
+                  throw $safeMessage
+              }
+              throw 'Discord notification failed: an unexpected notification error occurred; delivery was not confirmed.'
+          }
