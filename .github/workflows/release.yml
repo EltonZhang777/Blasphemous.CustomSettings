@@ -1,0 +1,131 @@
+name: Release
+
+# Every tag push is validated here. Do not filter by a version-looking glob:
+# malformed tags must fail visibly instead of silently skipping the release path.
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-draft:
+    name: Validate, build, and prepare draft release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout tagged commit with full history and tags
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Validate tag and fresh origin/main ancestry
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/Invoke-NativeProcess.ps1
+          . ./.github/release-tools/ReleaseVersion.ps1
+          . ./.github/release-tools/ReleaseAncestry.ps1
+
+          $root = (Get-Location).Path
+          $metadata = Resolve-ReleaseMetadata -Tag $env:RELEASE_TAG -ProjectFile ./Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj
+          $ancestry = Resolve-ReleaseAncestry -Tag $env:RELEASE_TAG -RepositoryPath $root
+          Write-Host "Validated release version '$($metadata.Version)' for tag '$($metadata.Tag)'."
+          Write-Host "Tag commit $($ancestry.TagCommit) is reachable from freshly fetched origin/main at $($ancestry.MainCommit)."
+
+          # This validated ASCII SemVer text is consumed as a release-only MSBuild override.
+          "RELEASE_VERSION=$($metadata.Version)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet restore Blasphemous.CustomSettings.sln
+          if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed with exit code $LASTEXITCODE." }
+
+      - name: Build Release with tag-derived version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A real Git checkout otherwise makes the SDK append SourceRevisionId
+          # to InformationalVersion/ProductVersion. Keep the raw tag-derived
+          # version for release provenance without changing project defaults.
+          dotnet build Blasphemous.CustomSettings.sln --configuration Release --no-restore -p:Version=$env:RELEASE_VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false -p:IncludeSourceRevisionInInformationalVersion=false
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE." }
+
+      - name: Test the built Release solution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet test Blasphemous.CustomSettings.sln --configuration Release --no-build --no-restore -p:Version=$env:RELEASE_VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false -p:IncludeSourceRevisionInInformationalVersion=false
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed with exit code $LASTEXITCODE." }
+
+      - name: Pack the distribution package explicitly once
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet pack Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj --configuration Release --no-build --no-restore --output artifacts/release/package -p:Version=$env:RELEASE_VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false -p:IncludeSourceRevisionInInformationalVersion=false
+          if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed with exit code $LASTEXITCODE." }
+
+      - name: Verify fresh runtime ZIP and explicit package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/ReleaseArtifacts.ps1
+
+          $report = Test-ReleaseArtifacts -ProjectRoot (Get-Location).Path -Version $env:RELEASE_VERSION
+          Write-Host "Runtime ZIP: $($report.ZipPath)"
+          Write-Host "Runtime ZIP entries: $($report.ZipEntries -join ', ')"
+          Write-Host "Runtime ZIP SHA-256: $($report.RuntimeZipSha256)"
+          Write-Host "Built plugin SHA-256: $($report.PluginSha256)"
+          Write-Host "Declared restored data SHA-256: $($report.DataSha256)"
+          Write-Host "Distribution package (kept local, never attached to GitHub): $($report.PackagePath)"
+          Write-Host "Package id '$($report.PackageId)', nuspec version '$($report.NuspecVersion)', title '$($report.PackageTitle)'."
+
+          $metadataReport = Test-ReleaseMetadata -ProjectRoot (Get-Location).Path -Version $env:RELEASE_VERSION
+          Write-Host "Generated ModInfo: $($metadataReport.ModInfoPath)"
+          Write-Host "ModInfo identity '$($metadataReport.ModInfoId)' / '$($metadataReport.ModInfoName)' / '$($metadataReport.ModInfoAuthor)', MOD_VERSION '$($metadataReport.ModInfoVersion)'."
+          Write-Host "Compiled plugin assembly '$($metadataReport.AssemblyName)': AssemblyVersion '$($metadataReport.AssemblyVersion)', compiled file version '$($metadataReport.CompiledFileVersion)', FileVersionInfo FileVersion '$($metadataReport.FileVersion)', compiled informational version '$($metadataReport.InformationalVersion)', ProductVersion '$($metadataReport.ProductVersion)'."
+          Write-Host 'Metadata was checked against the release normalization observed with .NET SDK 10.0.401, including a real Git checkout with SourceRevisionId suppressed only on release commands; a different toolchain normalization fails for review.'
+
+      - name: Revalidate fresh origin/main ancestry before GitHub draft handling
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/Invoke-NativeProcess.ps1
+          . ./.github/release-tools/ReleaseVersion.ps1
+          . ./.github/release-tools/ReleaseAncestry.ps1
+
+          $ancestry = Resolve-ReleaseAncestry -Tag $env:RELEASE_TAG -RepositoryPath (Get-Location).Path
+          Write-Host "Revalidated tag commit $($ancestry.TagCommit) against freshly fetched origin/main at $($ancestry.MainCommit) immediately before GitHub draft handling."
+
+      - name: Create or reuse GitHub draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/release-tools/Invoke-NativeProcess.ps1
+          . ./.github/release-tools/ReleaseVersion.ps1
+          . ./.github/release-tools/Sync-DraftRelease.ps1
+
+          $result = Sync-DraftRelease -Tag $env:RELEASE_TAG -ProjectFile ./Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj -ZipPath ./publish/CustomSettings.zip -Repository $env:GH_REPO
+          Write-Host "GitHub result: $($result.Action) for literal tag '$($result.Tag)'; release title '$($result.ExistingTitle)'."
+          Write-Host 'Only a draft was prepared. This workflow never publishes it, changes its prerelease flag, or certifies it as ready to publish; review the retained draft manually.'
