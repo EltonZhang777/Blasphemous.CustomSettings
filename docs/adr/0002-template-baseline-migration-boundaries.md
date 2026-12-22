@@ -1,0 +1,60 @@
+---
+status: accepted
+---
+
+# Template-baseline migration boundaries
+
+CustomSettings is moving to the Blasphemous template baseline without changing the Mod or turning the migration into an implementation of unrelated features. The repository owner confirmed the following boundaries for the migration. Existing generic decisions whose facts are identical in the referenced CustomBackgrounds migration apply here; the repository-specific boundaries below resolve the places where CustomSettings differs.
+
+## Preserved Mod and package identity
+
+- The Mod remains the nested `net35` project in the existing solution. Its layout, identity, runtime behavior, public API, dependency versions, generated metadata, and checked-in version `0.1.0` remain unchanged. This includes the `Custom Settings` title and product, `NewbieElton` author and company, `CustomSettings` target name and assembly, and the existing package references.
+- The ordinary local build keeps automatic NuGet pack-on-build. A release build disables that automatic behavior and explicitly packs the package with the release version. The existing `Blasphemous.CustomSettings` package identity and contents remain part of the package contract: the `lib/net35/CustomSettings.dll` assembly, generated `CustomSettings.xml` documentation, and dependency metadata are not removed merely to simplify the Mod archive.
+- The runtime package contains the freshly built `plugins/CustomSettings.dll` and the runtime data file `data/Blasphemous.NewbieEltonLibs.dll` supplied by the declared `Blasphemous.NewbieEltonLibs` `0.2.1` dependency. The repository has no tracked runtime resource tree today, so the migration must not invent runtime resources. XML documentation, symbols, tests, test runners, test dependencies, and unrelated build intermediates are not runtime package payload.
+- The expanded package remains at `publish/CustomSettings/` and the archive at `publish/CustomSettings.zip`, relative to the solution root. A clean build packages only the intended fresh payload, so stale or untracked files already present in output locations cannot leak into the archive. No promoted test project, including its assembly or dependencies, enters either the Mod archive or the NuGet package.
+
+## Explicit deployment
+
+- Deployment is opt-in. When `DeployToGame` is unset or `false`, the build does not read, validate, or touch `DevFolder`, even if a path is supplied. No hard-coded game or Steam path may remain in a build or packaging path.
+- Deployment runs only when `DeployToGame=true`. `DevFolder` must then be nonblank, exist, and be a directory before any deployment write. An invalid request fails the overall build clearly. Packaging may already have succeeded before that failure, but the command is not successful.
+- Deployment is additive. Matching package files are written to their corresponding paths under a valid destination, updating existing matches while leaving unrelated and stale files untouched. A real write failure fails the overall build. An exact mirror, ownership manifest, cleanup of unrelated files, or rollback of partial copies is not promised.
+
+## Automated test entry point
+
+- Add an adjacent root project named `Blasphemous.CustomSettings.Tests`, targeting `net48` with xUnit, and add it to the existing solution without moving or renaming the Mod project.
+- The test project directly references the real nested `net35` Mod. It starts blank: no copied template metadata tests, product behavior assertions, invented coverage claims, mocked Mod, linked or copied Mod source, or production API widening.
+- The project is explicitly non-packable. Its purpose is to establish a real build and test-host entry point for future tests; it does not assert behavioral coverage of the existing Mod.
+
+## Validation and formatting
+
+- Validation runs read-only on pushes to `main` and on ordinary `pull_request` activity of types `opened`, `synchronize`, and `reopened`. Pull-request validation has no branch, path, or ignore filters, so every target branch and draft pull request is covered. It does not use `pull_request_target`, repository or Actions secrets, publishing privileges, deployment, or cross-workflow artifact dependencies.
+- The baseline runs on Windows with .NET 10. Build-and-test and formatting are independent jobs without a dependency between them, so either result remains visible. The build-and-test job restores the solution, builds Release with deployment disabled, and runs the tests without claiming that hosted CI has already passed.
+- Formatting is verification-only and must not rewrite files. Tracked C# files with content must use CRLF and end with a newline; whitespace and warning-level style checks must report proposed changes as failure.
+- Keep the repository's existing `.editorconfig` style and naming policy. Change only the settings required by the new newline and formatting contract rather than importing the template's unrelated preferences. Existing source edits are limited to mechanical final-newline, line-ending, whitespace, and style corrections required by these gates; any required change that could alter behavior is reported instead of forced through.
+- The tracked zero-byte `Blasphemous.CustomSettings/ModEntry.cs` is preserved unchanged. The CRLF and final-newline requirements apply to non-empty tracked C# files; zero-byte files are explicitly exempt. The actual behavior of the formatting tools on an empty file must still be observed rather than assumed to pass.
+- The tracked `dotnet_format.bat` is left unchanged as a legacy development helper that restores and rewrites files. Maintenance documentation must identify that behavior and keep it distinct from the canonical read-only verification commands. No quality gate depends on that helper.
+
+## Version provenance and release lifecycle
+
+- A release is tag-driven. Accepted tags follow full SemVer 2.0.0 with at most one optional lowercase `v`; stable, prerelease, and build-metadata forms are accepted, while uppercase `V` and malformed versions are rejected before any release or publication effect.
+- The qualifying tag commit must be an ancestor of a freshly fetched `origin/main`; it need not be the branch tip. At the time of this decision the repository has no tags or releases, `main` is the default branch, and `dev` is ahead with `main` not its ancestor. A tag on the current `dev` commit is therefore expected to fail the ancestry rule until that commit becomes reachable from `main`.
+- The tag, without its optional leading `v`, is authoritative only for that release's version override. The generated released plugin metadata, NuGet package version, and release title use the tag-derived version, while the checked-in project version remains `0.1.0`. An ordinary build without the override continues to report the checked-in version. A new release title has the form `<Title> <Version>`, for example `Custom Settings 1.2.3`, with no leading `v`.
+- Before external effects, a qualifying run builds and tests Release with deployment disabled and the release override, disables automatic pack-on-build, and explicitly produces the one NuGet package for the tag version. Actual normalization of prerelease and build-metadata versions by the real build, NuGet, and assembly tooling must be verified before documenting a mapping; fidelity is not presumed.
+- GitHub receives a draft release carrying only the Mod ZIP, never the NuGet package. The workflow never publishes a GitHub draft or sets or clears its prerelease flag automatically; maintainers decide publication and prerelease status separately.
+- A tag with an already published GitHub release fails before modifying that release or publishing NuGet. A rerun that finds an existing draft for the same literal tag reuses it and replaces only the expected Mod ZIP with the fresh artifact. Title, notes, manually chosen prerelease state, and other assets remain untouched; unexpected assets are reported visibly, not silently deleted. Actual `gh` replacement behavior must be verified and is not assumed atomic.
+- If a later step fails after this run created or updated a draft, the draft is retained for inspection or retry. The overall run reports failure and documentation warns that the retained draft may be incomplete and is not automatically safe to publish. Automatic deletion of the draft is not part of the workflow.
+
+## Optional NuGet publication and notification
+
+- NuGet publication is optional and triggered by `NUGET_USERNAME` during a qualifying tag run. When configured, authentication uses NuGet trusted publishing through OIDC after the GitHub draft has been prepared, and the freshly built package is pushed immediately. Stable and prerelease tags follow the same path, so a prerelease package can become public and persistent while the GitHub release remains a draft. Authentication or a real push failure fails that job and the overall run rather than becoming a skip.
+- When `NUGET_USERNAME` is absent, the workflow emits a visible warning, skips NuGet authentication and push, and the draft-preparation run still succeeds. A package may be produced for validation in the runner but is neither published nor attached to GitHub.
+- If the normalized target NuGet version already exists, the effective push is skipped and the publishing job succeeds with a visible warning naming the package ID and version. The warning states that the existing package was not replaced and that its contents were not verified against the current build. This rule applies uniformly to same-tag reruns, different alias tags, and collisions caused by tooling normalization; it does not infer which tag occupied the version.
+- Discord notification runs only for a GitHub release event of type `published` whose release is neither a draft nor a prerelease. Every stable version, including `0.x`, is eligible without a major-version threshold. When `WEBHOOK_URL` is absent, the workflow warns and successfully skips without a request; a configured real HTTP failure fails notification. Neither secret values nor content that could reveal them are printed.
+
+## Documentation and evidence boundaries
+
+- Existing Chinese domain vocabulary, `CONTEXT.md`, the root agent instructions and tracker conventions, untouched prose, and the accepted history in ADR 0001 remain in place. No new domain term was identified for the migration, so the glossary is not expanded. New maintenance prose and migration decisions are written in English.
+- The existing English root README retains its original text and receives additive maintenance documentation. That documentation must describe commands, package contents, deployment, formatting, validation, release behavior, and optional integrations only as they actually exist and have been observed; failure and retention behavior is explicit.
+- `docs/spec/menu-api-spec.md` is a legacy Chinese design specification whose claims no longer match the implemented API. Its original body and terminology remain unchanged. During implementation, only an additive English status banner at the top may be added to mark it historical and superseded and to state that it is not the current API contract. Do not rewrite or translate its original prose as part of this migration.
+- Existing ignored outputs and local artifacts, including `publish/`, `bin/`, and `obj/`, are preserved. Verification must not treat old binaries as evidence for the migrated tree. Because the old inline build can write to a hard-coded game location, a normal build or test is not a safe probe until the packaging replacement is in place, and implementation verification must be isolated from existing artifacts and real game destinations.
+- This planning work records decisions only. It does not implement the migration or execute a hosted run, deployment, release, NuGet publication, or Discord notification. Local evidence must identify the exact tested tree; hosted CI, external write behavior, tool normalization, and other unexecuted integrations remain unverified until an authorized run actually observes them.
