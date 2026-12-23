@@ -80,7 +80,7 @@ With a valid directory, deployment creates `plugins/` and `data/` beneath `DevFo
 
 ## Formatting and source integrity
 
-The repository keeps its existing `.editorconfig` indentation, whitespace, style, and naming preferences. The migration added only the newline settings needed for the contract (`end_of_line = crlf` and `insert_final_newline = true`); it did not import a new style policy or raise diagnostics wholesale. `.gitattributes` keeps `* text=auto` for other text and assigns `*.cs text eol=crlf`, so tracked C# is checked out with CRLF.
+The repository keeps its existing `.editorconfig` indentation, whitespace, style, and naming preferences. The migration changed `insert_final_newline` to `true` and retained the existing `end_of_line = crlf` preference needed for the contract; it did not import a new style policy or raise diagnostics wholesale. `.gitattributes` keeps `* text=auto` for other text and assigns `*.cs text eol=crlf`, so tracked C# is checked out with CRLF.
 
 The formatting job first reads the raw bytes of every tracked `.cs` file in the working tree. Every non-empty tracked C# file must contain no bare LF, no bare CR, and must end in CRLF. Violations are reported with their paths and counts and make the job exit nonzero. The tracked zero-byte `Blasphemous.CustomSettings/ModEntry.cs` is intentionally preserved exactly empty and is the explicit named zero-byte exemption. It is reported as an exemption, not as a file whose contents passed a newline check. The raw gate reports any other zero-byte tracked C# file as skipped and does not count it as checked; it does not give it the named exemption. The formatter tool's own handling of empty files is not a substitute for this contract. Keep `ModEntry.cs` empty.
 
