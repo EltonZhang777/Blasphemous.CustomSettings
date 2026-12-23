@@ -46,64 +46,6 @@ function ConvertFrom-GhIncludedResponse {
     [pscustomobject]@{ Status = $status; Exists = $true; Release = $release }
 }
 
-function ConvertFrom-GhDraftReferenceResponse {
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory)][AllowEmptyString()][string]$StandardOutput,
-        [Parameter(Mandatory)][int]$ExitCode
-    )
-    if ($ExitCode -ne 0) {
-        throw "GitHub GraphQL draft lookup failed with exit code $ExitCode; refusing to guess whether a release exists."
-    }
-    if ([string]::IsNullOrWhiteSpace($StandardOutput)) {
-        throw 'GitHub GraphQL draft lookup returned empty output; refusing to guess whether a release exists.'
-    }
-    try {
-        $document = ConvertFrom-Json -InputObject $StandardOutput -ErrorAction Stop
-    } catch {
-        throw 'GitHub GraphQL draft lookup returned output that is not valid JSON.'
-    }
-    if ($null -eq $document -or $document -isnot [pscustomobject]) {
-        throw 'GitHub GraphQL draft lookup did not return one JSON object.'
-    }
-    $errorsProperty = $document.PSObject.Properties['errors']
-    if ($null -ne $errorsProperty -and $null -ne $errorsProperty.Value) {
-        throw 'GitHub GraphQL draft lookup returned errors; refusing to guess whether a release exists.'
-    }
-    $dataProperty = $document.PSObject.Properties['data']
-    if ($null -eq $dataProperty -or $dataProperty.Value -isnot [pscustomobject]) {
-        throw 'GitHub GraphQL draft lookup is missing an object data property.'
-    }
-    $repositoryProperty = $dataProperty.Value.PSObject.Properties['repository']
-    if ($null -eq $repositoryProperty -or $repositoryProperty.Value -isnot [pscustomobject]) {
-        throw 'GitHub GraphQL draft lookup is missing an object repository property.'
-    }
-    $releaseProperty = $repositoryProperty.Value.PSObject.Properties['release']
-    if ($null -eq $releaseProperty) {
-        throw 'GitHub GraphQL draft lookup is missing the release property.'
-    }
-    $release = $releaseProperty.Value
-    if ($null -eq $release) {
-        return [pscustomobject]@{ Exists = $false; DatabaseId = $null; IsDraft = $false }
-    }
-    if ($release -isnot [pscustomobject]) {
-        throw 'GitHub GraphQL draft lookup release property must be null or an object.'
-    }
-    $idProperty = $release.PSObject.Properties['databaseId']
-    if ($null -eq $idProperty -or -not (($idProperty.Value -is [int] -or $idProperty.Value -is [long]) -and $idProperty.Value -gt 0)) {
-        throw 'GitHub GraphQL draft lookup has no unambiguous positive integer databaseId.'
-    }
-    $draftProperty = $release.PSObject.Properties['isDraft']
-    if ($null -eq $draftProperty -or $draftProperty.Value -isnot [bool]) {
-        throw 'GitHub GraphQL draft lookup has no unambiguous boolean isDraft.'
-    }
-    [pscustomobject]@{
-        Exists = $true
-        DatabaseId = [long]$idProperty.Value
-        IsDraft = [bool]$draftProperty.Value
-    }
-}
-
 function ConvertTo-ReleaseRepository {
     [OutputType([pscustomobject])]
     param([Parameter(Mandatory)][string]$Repository)
@@ -183,8 +125,8 @@ function ConvertTo-ReleaseSnapshot {
 }
 
 function Get-ReleaseByLiteralTag {
-    # REST by tag exposes published releases. GraphQL by literal tag exposes a
-    # draft reference; its full metadata is then read from REST by release id.
+    # With contents:write, REST by literal tag returns both published releases
+    # and drafts, including the full metadata needed to preserve an existing one.
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][string]$Tag,
@@ -193,60 +135,20 @@ function Get-ReleaseByLiteralTag {
     )
     $repositoryParts = $Repository
     $encodedTag = [Uri]::EscapeDataString($Tag)
-    $publishedResponse = & $GhInvoker @(
+    $lookupResponse = & $GhInvoker @(
         'api', '--include', '--method', 'GET',
         "repos/$($repositoryParts.FullName)/releases/tags/$encodedTag"
     )
-    if ($null -eq $publishedResponse) {
-        throw 'gh invoker returned no result for the published release lookup.'
+    if ($null -eq $lookupResponse) {
+        throw 'gh invoker returned no result for the release lookup.'
     }
-    $publishedLookup = ConvertFrom-GhIncludedResponse -StandardOutput ([string]$publishedResponse.StdOut) -ExitCode ([int]$publishedResponse.ExitCode) -Context 'REST tag lookup'
-    if ($publishedLookup.Exists) {
-        $published = ConvertTo-ReleaseSnapshot -Release $publishedLookup.Release -ExpectedTag $Tag -Context 'REST tag lookup'
-        if ($published.IsDraft) {
-            throw "REST tag lookup for literal tag '$Tag' unexpectedly returned a draft; only published releases are trusted there, so refusing to modify it."
-        }
-        return [pscustomobject]@{ Exists = $true; Source = 'Published'; Release = $published }
-    }
-
-    $query = 'query RepositoryReleaseByTag($owner: String!, $name: String!, $tagName: String!) { repository(owner: $owner, name: $name) { release(tagName: $tagName) { databaseId isDraft } } }'
-    $referenceResponse = & $GhInvoker @(
-        'api', 'graphql', '--method', 'POST',
-        '-f', "query=$query",
-        '-f', "owner=$($repositoryParts.Owner)",
-        '-f', "name=$($repositoryParts.Name)",
-        '-f', "tagName=$Tag"
-    )
-    if ($null -eq $referenceResponse) {
-        throw 'gh invoker returned no result for the GraphQL draft lookup.'
-    }
-    $draftReference = ConvertFrom-GhDraftReferenceResponse -StandardOutput ([string]$referenceResponse.StdOut) -ExitCode ([int]$referenceResponse.ExitCode)
-    if (-not $draftReference.Exists) {
+    $lookup = ConvertFrom-GhIncludedResponse -StandardOutput ([string]$lookupResponse.StdOut) -ExitCode ([int]$lookupResponse.ExitCode) -Context 'REST tag lookup'
+    if (-not $lookup.Exists) {
         return [pscustomobject]@{ Exists = $false; Source = 'None'; Release = $null }
     }
-    if (-not $draftReference.IsDraft) {
-        throw "GraphQL found a non-draft release for literal tag '$Tag' although REST found no published release; refusing to modify it."
-    }
-
-    $detailsResponse = & $GhInvoker @(
-        'api', '--include', '--method', 'GET',
-        "repos/$($repositoryParts.FullName)/releases/$($draftReference.DatabaseId)"
-    )
-    if ($null -eq $detailsResponse) {
-        throw 'gh invoker returned no result for the draft details lookup.'
-    }
-    $detailsLookup = ConvertFrom-GhIncludedResponse -StandardOutput ([string]$detailsResponse.StdOut) -ExitCode ([int]$detailsResponse.ExitCode) -Context 'Draft details lookup'
-    if (-not $detailsLookup.Exists) {
-        throw "Draft details for literal tag '$Tag' were not found; refusing to guess or create a replacement."
-    }
-    $draft = ConvertTo-ReleaseSnapshot -Release $detailsLookup.Release -ExpectedTag $Tag -Context 'Draft details lookup'
-    if (-not $draft.IsDraft) {
-        throw "Draft details lookup for literal tag '$Tag' is not a draft; it contradicts the GraphQL reference, so refusing to modify it."
-    }
-    if ($draft.Id -ne $draftReference.DatabaseId) {
-        throw "Draft details id $($draft.Id) does not match GraphQL databaseId $($draftReference.DatabaseId); refusing to modify another release."
-    }
-    [pscustomobject]@{ Exists = $true; Source = 'Draft'; Release = $draft }
+    $release = ConvertTo-ReleaseSnapshot -Release $lookup.Release -ExpectedTag $Tag -Context 'REST tag lookup'
+    $source = if ($release.IsDraft) { 'Draft' } else { 'Published' }
+    [pscustomobject]@{ Exists = $true; Source = $source; Release = $release }
 }
 
 function Get-UnexpectedAssetName {

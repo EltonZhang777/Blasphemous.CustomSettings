@@ -122,12 +122,16 @@ try {
     Assert-Equal '--skip-duplicate --force-english-output' (($capturedArgs[7..8]) -join ' ') 'push requests both checked options'
     Assert-True (@($capturedWarning | Where-Object { $null -ne $_ }).Count -eq 0) 'confirmed push emits no occupied warning'
 
-    'only the observed duplicate line at exit zero becomes a visible, scoped warning-success'
+    'only the expected duplicate line, with or without the NuGet warn prefix, at exit zero becomes a visible, scoped warning-success'
     $duplicateOutput = "Package '$validPath' already exists at feed '$feed'.`r`n"
+    $duplicateWarningOutput = "warn : $duplicateOutput"
     foreach ($occupied in @(
         @{ StdOut = $duplicateOutput; StdErr = '' },
         @{ StdOut = ''; StdErr = "Determining projects to restore...`n$duplicateOutput" },
-        @{ StdOut = "warning NU...: optional diagnostic`n"; StdErr = $duplicateOutput }
+        @{ StdOut = "warning NU...: optional diagnostic`n"; StdErr = $duplicateOutput },
+        @{ StdOut = $duplicateWarningOutput; StdErr = '' },
+        @{ StdOut = ''; StdErr = "Determining projects to restore...`n$duplicateWarningOutput" },
+        @{ StdOut = "warning NU...: optional diagnostic`n"; StdErr = $duplicateWarningOutput }
     )) {
         $response = [pscustomobject]@{ ExitCode = 0; StdOut = $occupied.StdOut; StdErr = $occupied.StdErr }
         $warnings = $null
@@ -163,6 +167,7 @@ try {
         @{ Name = 'empty output'; StdOut = ''; StdErr = ''; Pattern = 'matched neither the observed pushed signal nor the observed occupied-version signal' },
         @{ Name = 'unrecognized prose'; StdOut = "Successfully uploaded $secret"; StdErr = ''; Pattern = 'matched neither' },
         @{ Name = 'localized or incomplete duplicate'; StdOut = "已存在 $secret"; StdErr = "Package 'x' already exists at feed 'y'"; Pattern = 'matched neither' },
+        @{ Name = 'occupied-looking line with a non-warning prefix'; StdOut = "error : $duplicateOutput"; StdErr = ''; Pattern = 'matched neither' },
         @{ Name = 'embedded pushed line'; StdOut = "prefix $pushedLine"; StdErr = ''; Pattern = 'matched neither' },
         @{ Name = 'duplicate and pushed lines together'; StdOut = "$pushedLine`n$duplicateOutput"; StdErr = ''; Pattern = 'both the observed pushed signal and the observed occupied-version signal' },
         @{ Name = 'signals split across stdout and stderr'; StdOut = $pushedLine; StdErr = $duplicateOutput; Pattern = 'both the observed pushed signal' }

@@ -7,10 +7,10 @@ $ErrorActionPreference = 'Stop'
 $script:NuGetSource = 'https://api.nuget.org/v3/index.json'
 # Output shapes this helper accepts with --skip-duplicate --force-english-output:
 # a successful push reports "Your package was pushed."; an occupied version
-# reports "Package '<path>' already exists at feed '<feed>'." with exit 0.
+# reports "warn : Package '<path>' already exists at feed '<feed>'." with exit 0.
 # Live pushed and occupied-version responses are NOT RUN in local acceptance;
 # the classification below is exercised only with injected fixture results.
-$script:DuplicatePattern = "(?im)^\s*Package\s+'[^'\r\n]+'\s+already exists at feed\s+'[^'\r\n]+'\.\s*$"
+$script:DuplicatePattern = "(?im)^\s*(?:warn\s*:\s*)?Package\s+'[^'\r\n]+'\s+already exists at feed\s+'[^'\r\n]+'\.\s*$"
 $script:PushedPattern = '(?im)^\s*Your package was pushed\.\s*$'
 
 function Protect-NuGetText {
