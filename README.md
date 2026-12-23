@@ -80,7 +80,7 @@ With a valid directory, deployment creates `plugins/` and `data/` beneath `DevFo
 
 ## Formatting and source integrity
 
-The repository keeps its existing `.editorconfig` and `.gitattributes`. `.editorconfig` was not changed by this migration round: its canonical Git blob equals the referenced sibling `dev` file (`d546ce49aee61de85ca92c19b73eadf7814b8c7b`), including the existing indentation, style, naming, `end_of_line = crlf`, and `insert_final_newline = true` preferences. `.gitattributes` keeps `* text=auto` for other text and assigns `*.cs text eol=crlf`, so tracked C# is checked out with CRLF.
+The repository's `.editorconfig` has the same canonical Git blob as the referenced sibling `dev` file (`d546ce49aee61de85ca92c19b73eadf7814b8c7b`). It retains the existing indentation, style, naming, and `end_of_line = crlf` preferences, while the migration changed `insert_final_newline` from `false` to `true`. `.gitattributes` adds `*.cs text eol=crlf` while keeping `* text=auto` for other text, so tracked C# is checked out with CRLF.
 
 Both hosted formatting gates follow the referenced PR 135 structure and order. The `Build` workflow checks formatting in its single `validate` job after build and test; the `formatting` job of `Validate PR` checks it independently of `build-and-test`. In both workflows the sequence is Resolve Projects, Check CRLF, Restore, Format Whitespace, and Format Style. `Resolve Projects` writes `SOLUTION`, and the read-only formatter invocations are exactly:
 
