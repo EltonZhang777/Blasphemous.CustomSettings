@@ -2,95 +2,157 @@ name: Build
 
 on:
   push:
-    tags: [ "v*" ]
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
-  # Build validation: runs on main branch pushes and version tags.
-  build:
-    runs-on: ubuntu-latest
+  build-and-test:
+    runs-on: windows-latest
 
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
-        dotnet-version: 8.0.x
+        dotnet-version: 10.0.x
 
-    - name: Build Project
+    - name: Resolve Projects
       run: |
-        dotnet restore
-        dotnet build --configuration Release --no-restore
+        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
+        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
+        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
+        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
+        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
 
-  # Release: only runs for semver version tags (e.g. v1.2.3) pushed to main.
-  # Creates a GitHub release with the mod zip and pushes the nupkg to nuget.org.
-  release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-      actions: read
-    runs-on: ubuntu-latest
+    - name: Restore
+      run: dotnet restore $env:SOLUTION
+
+    - name: Build
+      run: dotnet build $env:SOLUTION -c Release --no-restore -p:DeployToGame=false
+
+    - name: Test
+      run: dotnet test $env:SOLUTION -c Release --no-build
+
+  formatting:
+    runs-on: windows-latest
 
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
-        dotnet-version: 8.0.x
+        dotnet-version: 10.0.x
 
-    - name: Build Project
+    - name: Resolve Projects
       run: |
-        dotnet restore
-        dotnet build --configuration Release --no-restore
+        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
+        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
+        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
+        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
+        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
 
-    - name: Verify Prerequisite Dll
+    - name: Check CRLF
       run: |
-        PREREQ_VERSION=$(grep -oP '<NewbieEltonLibsVersion>\K[^<]+' ${{ github.event.repository.name }}/${{ github.event.repository.name }}.csproj)
-        DLL_PATH="$HOME/.nuget/packages/blasphemous.newbieeltonlibs/$PREREQ_VERSION/lib/net35/Blasphemous.NewbieEltonLibs.dll"
-        if [ -f "$DLL_PATH" ]; then
-          echo "prerequisite dll OK: $DLL_PATH"
-        else
-          echo "prerequisite dll MISSING for v$PREREQ_VERSION: $DLL_PATH"
-          exit 1
-        fi
+        #requires -Version 7.2
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
 
-    - name: Export Settings
-      run: |
-        MOD_TITLE=$(grep -oP '<Title>\K[^<]+' ${{ github.event.repository.name }}/${{ github.event.repository.name }}.csproj)
-        echo "MOD_TITLE=$MOD_TITLE" >> $GITHUB_ENV
-        MOD_NAME=$(grep -oP '<TargetName>\K[^<]+' ${{ github.event.repository.name }}/${{ github.event.repository.name }}.csproj)
-        echo "MOD_NAME=$MOD_NAME" >> $GITHUB_ENV
-        MOD_VERSION=$(grep -oP '<Version>\K[^<]+' ${{ github.event.repository.name }}/${{ github.event.repository.name }}.csproj)
-        echo "MOD_VERSION=$MOD_VERSION" >> $GITHUB_ENV
+        # Raw-byte newline gate for tracked C#. Run from the repository root.
+        $repoRoot = (Get-Location).Path
+        $trackedOutput = & git -c core.quotepath=false ls-files -z
+        if ($LASTEXITCODE -ne 0) {
+            throw "git ls-files failed with exit code $LASTEXITCODE."
+        }
 
-    - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ github.ref }}
-        release_name: ${{ env.MOD_NAME }} v${{ env.MOD_VERSION }}
-        draft: true
+        $trackedPaths = @(
+            ([string]($trackedOutput -join "`0")).Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries)
+        )
+        $trackedCSharp = @($trackedPaths | Where-Object {
+            [System.StringComparer]::OrdinalIgnoreCase.Equals([System.IO.Path]::GetExtension($_), '.cs')
+        })
+        if ($trackedCSharp.Count -eq 0) {
+            throw 'No tracked C# files were found to validate.'
+        }
 
-    - name: Upload Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: publish/${{ env.MOD_NAME }}.zip
-        asset_name: ${{ env.MOD_NAME }}.zip
-        asset_content_type: application/zip
+        $emptyExemption = 'Blasphemous.CustomSettings/ModEntry.cs'
+        $violations = [System.Collections.Generic.List[string]]::new()
+        $checkedCount = 0
+        $emptyExemptCount = 0
+        $otherEmptyCount = 0
 
-    - name: Upload Nuget
-      continue-on-error: true
-      run: |
-        for nupkg in $(find . -name "*.nupkg" -not -path "*/obj/*"); do
-          dotnet nuget push "$nupkg" -k ${{ secrets.NUGET_API_KEY }} -s https://api.nuget.org/v3/index.json
-        done
+        foreach ($relativePath in $trackedCSharp) {
+            $fullPath = Join-Path -Path $repoRoot -ChildPath $relativePath
+            if (-not [System.IO.File]::Exists($fullPath)) {
+                $violations.Add("${relativePath}: tracked file is missing from the workspace")
+                continue
+            }
+
+            $bytes = [System.IO.File]::ReadAllBytes($fullPath)
+            if ($bytes.Length -eq 0) {
+                if ($relativePath -ceq $emptyExemption) {
+                    $emptyExemptCount += 1
+                    Write-Output "Exempt zero-byte tracked C# file: $relativePath"
+                    continue
+                }
+                $otherEmptyCount += 1
+                Write-Output "Skipped zero-byte tracked C# file (the newline contract applies to non-empty files): $relativePath"
+                continue
+            }
+
+            $checkedCount += 1
+            $bareLf = 0
+            $bareCr = 0
+            for ($index = 0; $index -lt $bytes.Length; $index++) {
+                if ($bytes[$index] -eq 10 -and ($index -eq 0 -or $bytes[$index - 1] -ne 13)) {
+                    $bareLf += 1
+                }
+                if ($bytes[$index] -eq 13 -and ($index + 1 -ge $bytes.Length -or $bytes[$index + 1] -ne 10)) {
+                    $bareCr += 1
+                }
+            }
+
+            $reasons = [System.Collections.Generic.List[string]]::new()
+            if ($bareLf -gt 0) {
+                $reasons.Add("$bareLf bare LF line ending(s)")
+            }
+            if ($bareCr -gt 0) {
+                $reasons.Add("$bareCr bare CR line ending(s)")
+            }
+            $hasFinalCrlf = $bytes.Length -ge 2 -and $bytes[$bytes.Length - 2] -eq 13 -and $bytes[$bytes.Length - 1] -eq 10
+            if (-not $hasFinalCrlf) {
+                $reasons.Add('missing final CRLF newline')
+            }
+
+            if ($reasons.Count -gt 0) {
+                $violations.Add("${relativePath}: $($reasons -join '; ')")
+            }
+        }
+
+        if ($violations.Count -gt 0) {
+            foreach ($violation in $violations) {
+                Write-Output "::error::$violation"
+            }
+            Write-Output "Tracked C# newline contract failed with $($violations.Count) violation(s)."
+            exit 1
+        }
+
+        Write-Output "Tracked C# newline contract passed: $checkedCount non-empty file(s) use CRLF with a final newline; $emptyExemptCount explicit zero-byte ModEntry.cs exemption(s); $otherEmptyCount other zero-byte file(s) skipped."
+
+    - name: Restore
+      run: dotnet restore $env:SOLUTION
+
+    - name: Format Whitespace
+      run: dotnet format $env:SOLUTION whitespace --verify-no-changes
+
+    - name: Format Style
+      run: dotnet format $env:SOLUTION style --severity warn --verify-no-changes

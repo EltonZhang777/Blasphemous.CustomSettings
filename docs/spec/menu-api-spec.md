@@ -1,3 +1,5 @@
+> **HISTORICAL STATUS - ADDITIVE ENGLISH NOTICE:** This file records an earlier, unimplemented CustomSettings menu API design that has been superseded by the actual implementation. It is a historical design document, **not the current API contract**. The original Chinese text and its embedded English technical terms are preserved unchanged below; adding this English notice creates an intentional bilingual mixture, not a translation.
+
 # Spec — CustomSettings 设置菜单 API（注册设置项 + 自定义子页）
 
 > 状态：**Spec（已确认决策）**，尚未写代码。

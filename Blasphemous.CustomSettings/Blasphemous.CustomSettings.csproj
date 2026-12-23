@@ -28,35 +28,6 @@
     <PackageReference Include="Blasphemous.NewbieEltonLibs" Version="$(NewbieEltonLibsVersion)" />
   </ItemGroup>
 
-  <Target Name="Development" AfterTargets="PostBuildEvent">
-
-    <!-- Get plugin & resources -->
-    <ItemGroup>
-      <PluginDll Include="$(TargetPath)" />
-      <Resources Include="$(SolutionDir)\resources\**\*.*" />
-      <DataDlls Include="$(NuGetPackageRoot)blasphemous.newbieeltonlibs\$(NewbieEltonLibsVersion)\lib\net35\Blasphemous.NewbieEltonLibs.dll" />
-    </ItemGroup>
-
-    <!-- Get export directories -->
-    <PropertyGroup>
-      <DevFolder Condition="'$(DevFolder)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Blasphemous\Modding\</DevFolder>
-      <PublishFolder>$(SolutionDir)\publish\$(TargetName)</PublishFolder>
-    </PropertyGroup>
-
-    <!-- Export to dev folder -->
-    <Copy SourceFiles="@(Resources)" DestinationFolder="$(DevFolder)\%(RecursiveDir)" SkipUnchangedFiles="true" Condition="Exists('$(DevFolder)')" />
-    <Copy SourceFiles="@(PluginDll)" DestinationFolder="$(DevFolder)\plugins" SkipUnchangedFiles="true" Condition="Exists('$(DevFolder)')" />
-    <Copy SourceFiles="@(DataDlls)" DestinationFolder="$(DevFolder)\data" SkipUnchangedFiles="true" Condition="Exists('$(DevFolder)')" />
-
-    <!-- Export to publish folder -->
-    <RemoveDir Directories="$(PublishFolder)" />
-    <Copy SourceFiles="@(Resources)" DestinationFolder="$(PublishFolder)\%(RecursiveDir)" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="@(PluginDll)" DestinationFolder="$(PublishFolder)\plugins" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="@(DataDlls)" DestinationFolder="$(PublishFolder)\data" SkipUnchangedFiles="true" />
-    <ZipDirectory SourceDirectory="$(PublishFolder)" DestinationFile="$(PublishFolder)\..\$(TargetName).zip" Overwrite="true" />
-
-  </Target>
-
   <Target Name="AddGeneratedFile" BeforeTargets="BeforeCompile;CoreCompile" Inputs="$(MSBuildAllProjects)" Outputs="$(IntermediateOutputPath)GeneratedFile.cs">
 
     <!-- Create ModInfo class from relevant data -->
@@ -76,5 +47,6 @@
 
   </Target>
   
-</Project>
+  <Import Project="Blasphemous.CustomSettings.targets" />
 
+</Project>

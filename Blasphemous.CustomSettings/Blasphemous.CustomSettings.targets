@@ -1,0 +1,36 @@
+﻿<Project>
+
+  <!-- Package outputs are anchored to the repository root, not SolutionDir, so direct project builds agree with solution builds. -->
+  <PropertyGroup>
+    <CustomSettingsSolutionRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..'))</CustomSettingsSolutionRoot>
+    <CustomSettingsPublishRoot>$(CustomSettingsSolutionRoot)\publish</CustomSettingsPublishRoot>
+    <CustomSettingsRuntimeDirectory>$(CustomSettingsPublishRoot)\$(TargetName)</CustomSettingsRuntimeDirectory>
+    <CustomSettingsRuntimeArchive>$(CustomSettingsPublishRoot)\$(TargetName).zip</CustomSettingsRuntimeArchive>
+    <CustomSettingsRuntimeDataDll>$(NuGetPackageRoot)blasphemous.newbieeltonlibs\$(NewbieEltonLibsVersion)\lib\net35\Blasphemous.NewbieEltonLibs.dll</CustomSettingsRuntimeDataDll>
+  </PropertyGroup>
+
+  <Target Name="PackageCustomSettingsRuntime" AfterTargets="Build">
+    <Error Condition="!Exists('$(TargetPath)')" Text="CustomSettings runtime packaging could not find the freshly built plugin at '$(TargetPath)'." />
+    <Error Condition="!Exists('$(CustomSettingsRuntimeDataDll)')" Text="CustomSettings runtime packaging could not find the restored Blasphemous.NewbieEltonLibs $(NewbieEltonLibsVersion) runtime data DLL at '$(CustomSettingsRuntimeDataDll)'. Restore the declared dependency before building." />
+
+    <!-- Rebuild only managed package locations so archived files always come from this package run. -->
+    <RemoveDir Directories="$(CustomSettingsRuntimeDirectory)" />
+    <Delete Files="$(CustomSettingsRuntimeArchive)" />
+    <MakeDir Directories="$(CustomSettingsRuntimeDirectory)\plugins;$(CustomSettingsRuntimeDirectory)\data" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(CustomSettingsRuntimeDirectory)\plugins\$(TargetFileName)" />
+    <Copy SourceFiles="$(CustomSettingsRuntimeDataDll)" DestinationFiles="$(CustomSettingsRuntimeDirectory)\data\Blasphemous.NewbieEltonLibs.dll" />
+    <ZipDirectory SourceDirectory="$(CustomSettingsRuntimeDirectory)" DestinationFile="$(CustomSettingsRuntimeArchive)" Overwrite="true" />
+  </Target>
+
+  <!-- Deployment is a separate opt-in step. DevFolder is never evaluated when DeployToGame is unset or false. -->
+  <Target Name="DeployCustomSettingsRuntime" AfterTargets="PackageCustomSettingsRuntime" Condition="'$(DeployToGame)' == 'true'">
+    <Error Condition="$([System.String]::IsNullOrWhiteSpace('$(DevFolder)'))" Text="DeployToGame=true requires DevFolder to be a non-blank path. No deployment files were written." />
+    <Error Condition="!$([System.IO.Directory]::Exists('$(DevFolder)'))" Text="DeployToGame=true requires DevFolder to identify an existing directory. The path '$(DevFolder)' is missing or is not a directory. No deployment files were written." />
+
+    <!-- Additive copy only: unrelated and stale destination files are intentionally left alone. -->
+    <MakeDir Directories="$(DevFolder)\plugins;$(DevFolder)\data" />
+    <Copy SourceFiles="$(CustomSettingsRuntimeDirectory)\plugins\$(TargetFileName)" DestinationFiles="$(DevFolder)\plugins\$(TargetFileName)" Retries="0" />
+    <Copy SourceFiles="$(CustomSettingsRuntimeDirectory)\data\Blasphemous.NewbieEltonLibs.dll" DestinationFiles="$(DevFolder)\data\Blasphemous.NewbieEltonLibs.dll" Retries="0" />
+  </Target>
+
+</Project>
