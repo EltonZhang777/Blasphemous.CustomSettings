@@ -1,35 +1,28 @@
-name: Discord
-
 on:
   release:
-    types: [ published ]
-
-permissions:
-  contents: read
+    types: [published]
 
 jobs:
   discord:
-    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-
-    env:
-      WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
     steps:
-    - name: Check Webhook Configuration
-      id: webhook
-      shell: pwsh
-      run: |
-        $configured = -not [string]::IsNullOrWhiteSpace($env:WEBHOOK_URL)
-        "configured=$($configured.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-
-    - name: Warn Missing Webhook
-      if: steps.webhook.outputs.configured != 'true'
-      run: echo "::warning::WEBHOOK_URL is not set or blank; skipping the Discord notification."
-
-    - name: Notify Discord
-      if: steps.webhook.outputs.configured == 'true'
-      uses: step-security/github-releases-to-discord@v1.20.0
-      with:
-        webhook_url: ${{ secrets.WEBHOOK_URL }}
-        footer_timestamp: true
+      - name: Check Webhook Configuration
+        id: webhook
+        shell: pwsh
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: |
+          $configured = -not [string]::IsNullOrWhiteSpace($env:WEBHOOK_URL)
+          "configured=$($configured.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Warn Missing Webhook
+        if: steps.webhook.outputs.configured != 'true'
+        run: echo "::warning::WEBHOOK_URL is not set or blank; skipping the Discord notification."
+      - name: Notify Discord
+        if: steps.webhook.outputs.configured == 'true'
+        uses: step-security/github-releases-to-discord@v1.20.0
+        with:
+          webhook_url: ${{ secrets.WEBHOOK_URL }}
+          footer_timestamp: true

@@ -50,7 +50,13 @@ jobs:
         if ($LASTEXITCODE -ne 0) { throw "Tag commit $env:GITHUB_SHA is not an ancestor of origin/main." }
 
     - name: Resolve Projects
-      run: ./.github/release-tools/Resolve-Projects.ps1
+      run: |
+        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
+        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
+        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
+        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
+        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
+        "MOD_PROJECT=$($mod[0].FullName)" >> $env:GITHUB_ENV
 
     - name: Restore
       run: dotnet restore $env:SOLUTION
@@ -86,7 +92,418 @@ jobs:
     - name: Create Or Update Draft Release
       env:
         GH_TOKEN: ${{ github.token }}
-      run: ./.github/release-tools/Update-DraftRelease.ps1
+      run: |
+        #requires -Version 7.2
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+
+        function Invoke-NativeProcess {
+            <#
+            .SYNOPSIS
+            Runs an executable directly, without a shell, and captures its output and
+            exit code.
+
+            .DESCRIPTION
+            Arguments are passed individually through ProcessStartInfo.ArgumentList.
+            Environment variables are inherited and are never copied into the result.
+            A nonzero exit code is returned to the caller for explicit classification.
+            #>
+            [CmdletBinding()]
+            param(
+                [Parameter(Mandatory)]
+                [string]$FilePath,
+
+                [string[]]$Arguments = @()
+            )
+
+            if ([string]::IsNullOrWhiteSpace($FilePath)) {
+                throw 'A native executable path is required.'
+            }
+            $startInfo = [Diagnostics.ProcessStartInfo]::new()
+            $startInfo.FileName = $FilePath
+            $startInfo.UseShellExecute = $false
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+            $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+            $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+            foreach ($argument in $Arguments) {
+                if ($null -eq $argument) { throw 'Native process arguments cannot be null.' }
+                [void]$startInfo.ArgumentList.Add([string]$argument)
+            }
+
+            $process = [Diagnostics.Process]::new()
+            $process.StartInfo = $startInfo
+            try {
+                if (-not $process.Start()) { throw "Could not start native process '$FilePath'." }
+                # Read both pipes concurrently so neither can fill and deadlock the child.
+                $standardOutputTask = $process.StandardOutput.ReadToEndAsync()
+                $standardErrorTask = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                [pscustomobject]@{
+                    ExitCode = $process.ExitCode
+                    StdOut = $standardOutputTask.GetAwaiter().GetResult()
+                    StdErr = $standardErrorTask.GetAwaiter().GetResult()
+                }
+            } finally {
+                $process.Dispose()
+            }
+        }
+
+        function ConvertFrom-GhIncludedResponse {
+            # Only HTTP 200 with exit 0 is an existing release. Only HTTP 404 with a
+            # nonzero exit is confirmed absence. Every other response fails closed.
+            [OutputType([pscustomobject])]
+            param(
+                [Parameter(Mandatory)][AllowEmptyString()][string]$StandardOutput,
+                [Parameter(Mandatory)][int]$ExitCode,
+                [Parameter(Mandatory)][string]$Context
+            )
+            $statusMatch = [regex]::Match(
+                $StandardOutput,
+                '\AHTTP/\S+\s+(?<status>[0-9]{3})[^\r\n]*\r?\n(?<rest>[\s\S]*)\z'
+            )
+            if (-not $statusMatch.Success) {
+                throw "$Context returned no parseable HTTP status and headers; refusing to guess whether a release exists."
+            }
+            $status = [int]$statusMatch.Groups['status'].Value
+            # The status line consumed its own CRLF. A response with no header fields
+            # therefore starts with the single remaining blank-line CRLF; responses
+            # with headers end their header block with CRLF CRLF.
+            $separator = [regex]::Match($statusMatch.Groups['rest'].Value, '\A\r?\n|\r?\n\r?\n')
+            if (-not $separator.Success) {
+                throw "$Context returned an HTTP status but no complete header terminator."
+            }
+            $body = $statusMatch.Groups['rest'].Value.Substring($separator.Index + $separator.Length)
+            if ($status -eq 404 -and $ExitCode -ne 0) {
+                return [pscustomobject]@{ Status = $status; Exists = $false; Release = $null }
+            }
+            if ($status -ne 200 -or $ExitCode -ne 0) {
+                throw "$Context failed with exit code $ExitCode and HTTP status $status; refusing to guess whether a release exists."
+            }
+            try {
+                $release = ConvertFrom-Json -InputObject $body -ErrorAction Stop
+            } catch {
+                throw "$Context returned HTTP 200 but its JSON body could not be parsed."
+            }
+            if ($null -eq $release -or $release -isnot [pscustomobject]) {
+                throw "$Context returned HTTP 200 but not a single release JSON object."
+            }
+            [pscustomobject]@{ Status = $status; Exists = $true; Release = $release }
+        }
+
+        function ConvertTo-ReleaseRepository {
+            [OutputType([pscustomobject])]
+            param([Parameter(Mandatory)][string]$Repository)
+            if ($Repository -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\z') {
+                throw "Repository must be an explicit owner/name pair, not '$Repository'."
+            }
+            $parts = $Repository.Split('/')
+            $repositoryParts = [pscustomobject]@{ FullName = $Repository; Owner = $parts[0]; Name = $parts[1] }
+            $repositoryParts.PSTypeNames.Insert(0, 'CustomSettings.ReleaseRepository')
+            return $repositoryParts
+        }
+
+        function ConvertTo-ReleaseSnapshot {
+            [OutputType([pscustomobject])]
+            param(
+                [Parameter(Mandatory)][AllowNull()]$Release,
+                [Parameter(Mandatory)][string]$ExpectedTag,
+                [Parameter(Mandatory)][string]$Context
+            )
+            if ($null -eq $Release -or $Release -isnot [pscustomobject]) {
+                throw "$Context response is not one release object; refusing to modify it."
+            }
+            $idProperty = $Release.PSObject.Properties['id']
+            if ($null -eq $idProperty -or -not (($idProperty.Value -is [int] -or $idProperty.Value -is [long]) -and $idProperty.Value -gt 0)) {
+                throw "$Context has no unambiguous positive integer id; refusing to modify it."
+            }
+            $tagProperty = $Release.PSObject.Properties['tag_name']
+            if ($null -eq $tagProperty -or $tagProperty.Value -isnot [string] -or $tagProperty.Value -cne $ExpectedTag) {
+                $actualTag = if ($null -eq $tagProperty) { '<missing>' } else { [string]$tagProperty.Value }
+                throw "$Context returned tag '$actualTag' instead of literal '$ExpectedTag'; refusing to modify it."
+            }
+            $draftProperty = $Release.PSObject.Properties['draft']
+            if ($null -eq $draftProperty -or $draftProperty.Value -isnot [bool]) {
+                throw "$Context has no unambiguous draft flag; refusing to modify it."
+            }
+            foreach ($propertyName in @('name', 'body', 'assets')) {
+                if ($null -eq $Release.PSObject.Properties[$propertyName]) {
+                    throw "$Context is missing '$propertyName'; refusing to modify a release whose state cannot be verified."
+                }
+            }
+            $prereleaseProperty = $Release.PSObject.Properties['prerelease']
+            if ($null -eq $prereleaseProperty -or $prereleaseProperty.Value -isnot [bool]) {
+                throw "$Context has no unambiguous prerelease flag; refusing to modify it."
+            }
+            $nameProperty = $Release.PSObject.Properties['name']
+            if ($null -ne $nameProperty.Value -and $nameProperty.Value -isnot [string]) {
+                throw "$Context has an ambiguous title value; refusing to modify it."
+            }
+            $bodyProperty = $Release.PSObject.Properties['body']
+            if ($null -ne $bodyProperty.Value -and $bodyProperty.Value -isnot [string]) {
+                throw "$Context has ambiguous notes; refusing to modify them."
+            }
+            $assetsProperty = $Release.PSObject.Properties['assets']
+            if ($assetsProperty.Value -isnot [array]) {
+                throw "$Context assets must be an array; refusing to modify the release."
+            }
+            $assetNames = [Collections.Generic.List[string]]::new()
+            foreach ($asset in $assetsProperty.Value) {
+                if ($null -eq $asset -or $asset -isnot [pscustomobject]) {
+                    throw "$Context contains an asset without a valid name; refusing to modify the release."
+                }
+                $assetNameProperty = $asset.PSObject.Properties['name']
+                if ($null -eq $assetNameProperty -or $assetNameProperty.Value -isnot [string] -or [string]::IsNullOrEmpty($assetNameProperty.Value)) {
+                    throw "$Context contains an asset without a valid name; refusing to modify the release."
+                }
+                $assetNames.Add($assetNameProperty.Value)
+            }
+            [pscustomobject]@{
+                Id = [long]$idProperty.Value
+                Tag = $tagProperty.Value
+                IsDraft = [bool]$draftProperty.Value
+                IsPrerelease = [bool]$prereleaseProperty.Value
+                Name = $nameProperty.Value
+                Body = $bodyProperty.Value
+                AssetNames = [string[]]$assetNames.ToArray()
+            }
+        }
+
+        function Get-ReleaseByLiteralTag {
+            # With contents:write, REST by literal tag returns both published releases
+            # and drafts, including the full metadata needed to preserve an existing one.
+            [OutputType([pscustomobject])]
+            param(
+                [Parameter(Mandatory)][string]$Tag,
+                [Parameter(Mandatory)][ValidateScript({ $_.PSTypeNames -ccontains 'CustomSettings.ReleaseRepository' })][pscustomobject]$Repository,
+                [Parameter(Mandatory)][scriptblock]$GhInvoker
+            )
+            $repositoryParts = $Repository
+            $encodedTag = [Uri]::EscapeDataString($Tag)
+            $lookupResponse = & $GhInvoker @(
+                'api', '--include', '--method', 'GET',
+                "repos/$($repositoryParts.FullName)/releases/tags/$encodedTag"
+            )
+            if ($null -eq $lookupResponse) {
+                throw 'gh invoker returned no result for the release lookup.'
+            }
+            $lookup = ConvertFrom-GhIncludedResponse -StandardOutput ([string]$lookupResponse.StdOut) -ExitCode ([int]$lookupResponse.ExitCode) -Context 'REST tag lookup'
+            if (-not $lookup.Exists) {
+                return [pscustomobject]@{ Exists = $false; Source = 'None'; Release = $null }
+            }
+            $release = ConvertTo-ReleaseSnapshot -Release $lookup.Release -ExpectedTag $Tag -Context 'REST tag lookup'
+            $source = if ($release.IsDraft) { 'Draft' } else { 'Published' }
+            [pscustomobject]@{ Exists = $true; Source = $source; Release = $release }
+        }
+
+        function Get-UnexpectedAssetName {
+            param(
+                [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$AssetNames,
+                [Parameter(Mandatory)][string]$ZipName
+            )
+            return @($AssetNames | Where-Object { $_ -cne $ZipName } | Sort-Object -CaseSensitive)
+        }
+
+        function Assert-PreservedDraftState {
+            param(
+                [Parameter(Mandatory)]$Expected,
+                [Parameter(Mandatory)]$Actual,
+                [Parameter(Mandatory)][string]$ZipName,
+                [Parameter(Mandatory)][string]$Stage
+            )
+            if ($Actual.Id -ne $Expected.Id -or $Actual.Tag -cne $Expected.Tag -or -not $Actual.IsDraft) {
+                throw "$Stage did not confirm the same literal-tag draft; nothing was published or deleted automatically. Inspect the retained draft."
+            }
+            if ($Actual.Name -cne $Expected.Name) {
+                throw "$Stage found that the existing draft title changed; it was not edited or repaired automatically. Inspect the retained draft."
+            }
+            if (-not [string]::Equals([string]$Actual.Body, [string]$Expected.Body, [StringComparison]::Ordinal)) {
+                throw "$Stage found that the existing draft notes changed; they were not edited or repaired automatically. Inspect the retained draft."
+            }
+            if ($Actual.IsPrerelease -ne $Expected.IsPrerelease) {
+                throw "$Stage found that the existing draft prerelease choice changed; it was not edited or repaired automatically. Inspect the retained draft."
+            }
+            $expectedUnexpected = @(Get-UnexpectedAssetName -AssetNames $Expected.AssetNames -ZipName $ZipName)
+            $actualUnexpected = @(Get-UnexpectedAssetName -AssetNames $Actual.AssetNames -ZipName $ZipName)
+            if (($expectedUnexpected -join "`n") -cne ($actualUnexpected -join "`n")) {
+                throw "$Stage found that unexpected assets changed; nothing was deleted or repaired automatically. Inspect the retained draft."
+            }
+            if (@($Actual.AssetNames | Where-Object { $_ -ceq $ZipName }).Count -gt 1) {
+                throw "$Stage reports more than one '$ZipName' asset; refusing to guess which one to replace."
+            }
+        }
+
+        function Assert-GhMutationSucceeded {
+            param(
+                [Parameter(Mandatory)][AllowNull()]$Response,
+                [Parameter(Mandatory)][string]$Action,
+                [Parameter(Mandatory)][string]$RetentionMessage
+            )
+            if ($null -eq $Response -or $Response.ExitCode -ne 0) {
+                $exitCode = if ($null -eq $Response) { '<no result>' } else { $Response.ExitCode }
+                $detail = if ($null -eq $Response) { '' } else { ([string]$Response.StdErr).Trim() }
+                throw "$Action failed with exit code $exitCode. $RetentionMessage gh: $detail"
+            }
+        }
+
+        function Update-DraftRelease {
+            <#
+            .SYNOPSIS
+            Creates a fresh draft or replaces only the expected ZIP on a literal-tag
+            draft. It never edits draft metadata, publishes, deletes, or clears flags.
+
+            .DESCRIPTION
+            --clobber is not atomic. State is re-read immediately before upload; a
+            concurrently published or changed draft fails that recheck. GitHub offers
+            no conditional asset-replacement operation, so a publication racing after
+            the last recheck and during upload cannot be excluded by this workflow.
+            #>
+            [OutputType([pscustomobject])]
+            param(
+                [Parameter(Mandatory)][string]$Tag,
+                [Parameter(Mandatory)][string]$Repository,
+                [Parameter(Mandatory)][string]$ZipPath,
+                [Parameter(Mandatory)][string]$Title,
+                [string]$Notes = 'Draft release for tag.',
+                [scriptblock]$GhInvoker
+            )
+            $repositoryParts = ConvertTo-ReleaseRepository -Repository $Repository
+            $fullZipPath = [IO.Path]::GetFullPath($ZipPath)
+            $zipName = [IO.Path]::GetFileName($fullZipPath)
+            if ($zipName -cne 'CustomSettings.zip') {
+                throw "The only supported release asset is CustomSettings.zip; refusing '$fullZipPath'."
+            }
+            if (-not [IO.File]::Exists($fullZipPath)) {
+                throw "The fresh $zipName was not found at $fullZipPath."
+            }
+            if ((Get-Item -LiteralPath $fullZipPath).Length -le 0) {
+                throw "The fresh $zipName at $fullZipPath is empty."
+            }
+            if ([string]::IsNullOrWhiteSpace($Title)) {
+                throw 'A release title is required.'
+            }
+            if (-not $PSBoundParameters.ContainsKey('GhInvoker')) {
+                $GhInvoker = {
+                    param([string[]]$Arguments)
+                    Invoke-NativeProcess -FilePath 'gh' -Arguments $Arguments
+                }
+            }
+
+            $lookup = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
+            if ($lookup.Exists -and -not $lookup.Release.IsDraft) {
+                throw "Release for literal tag '$Tag' is published; refusing to modify its title, notes, flags, or assets."
+            }
+
+            if (-not $lookup.Exists) {
+                Write-Host "No release exists for literal tag '$Tag'. Creating a draft named '$Title' with only $zipName; no prerelease flag is set."
+                $createArguments = @(
+                    'release', 'create', '--repo', $repositoryParts.FullName, '--draft', '--verify-tag',
+                    '--title', $Title, '--notes', $Notes, $Tag, $fullZipPath
+                )
+                $createResult = & $GhInvoker $createArguments
+                Assert-GhMutationSucceeded -Response $createResult -Action 'gh release create' -RetentionMessage 'A draft may have been created and may be incomplete; it is retained for inspection. No automatic cleanup, publication, or flag change was attempted.'
+
+                try {
+                    $readBack = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
+                } catch {
+                    throw "Draft read-back failed after create: $($_.Exception.Message) Any created draft is retained; no automatic cleanup or publication was attempted."
+                }
+                if (-not $readBack.Exists -or -not $readBack.Release.IsDraft) {
+                    throw "Read-back after create did not confirm a draft for '$Tag'. Any created draft is retained; nothing was deleted, edited, or published automatically."
+                }
+                $created = $readBack.Release
+                if ($created.Tag -cne $Tag -or $created.Name -cne $Title) {
+                    throw 'Read-back after create did not confirm the literal tag and requested title. The retained draft was not edited automatically.'
+                }
+                if (-not [string]::Equals([string]$created.Body, $Notes, [StringComparison]::Ordinal)) {
+                    throw 'Read-back after create did not confirm the requested notes. The retained draft was not edited automatically.'
+                }
+                if ($created.IsPrerelease) {
+                    throw 'Read-back after create found a prerelease flag that this workflow did not set. The retained draft was not edited or published automatically.'
+                }
+                $unexpected = @(Get-UnexpectedAssetName -AssetNames $created.AssetNames -ZipName $zipName)
+                if ($unexpected.Count -ne 0) {
+                    throw "Read-back after create found unexpected assets: $($unexpected -join ', '). They were retained, not deleted; inspect the draft."
+                }
+                if (@($created.AssetNames | Where-Object { $_ -ceq $zipName }).Count -ne 1) {
+                    throw "Read-back after create did not confirm exactly one fresh $zipName. The retained draft was not edited, cleaned up, or published."
+                }
+                return [pscustomobject]@{
+                    Action = 'CreatedDraft'
+                    Tag = $Tag
+                    Title = $Title
+                    Notes = $Notes
+                    ExistingAsset = $false
+                    UnexpectedAssets = @()
+                }
+            }
+
+            $before = $lookup.Release
+            $unexpectedBefore = @(Get-UnexpectedAssetName -AssetNames $before.AssetNames -ZipName $zipName)
+            if ($unexpectedBefore.Count -ne 0) {
+                Write-Warning "Existing draft for tag '$Tag' contains unexpected assets that will be left untouched and are never deleted: $($unexpectedBefore -join ', '). Only the expected asset '$zipName' will be replaced."
+            }
+            $caseVariants = @($before.AssetNames | Where-Object { $_ -cne $zipName -and $_ -ieq $zipName })
+            if ($caseVariants.Count -ne 0) {
+                throw "Existing draft has an unexpected case variant '$($caseVariants[0])' of the expected asset. It is left untouched; refusing a replacement that might resolve the wrong asset name."
+            }
+            if (@($before.AssetNames | Where-Object { $_ -ceq $zipName }).Count -gt 1) {
+                throw "Existing draft reports more than one '$zipName' asset; refusing to guess which one to replace."
+            }
+            Write-Host "Reusing existing draft for literal tag '$Tag'. Its title, notes, prerelease choice, and other assets will not be modified. gh --clobber replacement is non-atomic; the draft is retained on failure."
+
+            # The last read happens immediately before the modifying command. If the
+            # draft was published or its preserved state changed, fail without upload.
+            $currentLookup = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
+            if (-not $currentLookup.Exists) {
+                throw "Existing draft for '$Tag' disappeared before upload; refusing to create or modify a release in this state."
+            }
+            Assert-PreservedDraftState -Expected $before -Actual $currentLookup.Release -ZipName $zipName -Stage 'Read immediately before upload'
+
+            $uploadArguments = @(
+                'release', 'upload', '--clobber', '--repo', $repositoryParts.FullName, $Tag, $fullZipPath
+            )
+            $uploadResult = & $GhInvoker $uploadArguments
+            Assert-GhMutationSucceeded -Response $uploadResult -Action 'gh release upload --clobber' -RetentionMessage 'Replacement is not atomic: the previous asset may already be removed or the replacement may be missing or incomplete. The draft is retained for inspection; no automatic cleanup, publication, or flag change was attempted.'
+
+            try {
+                $readBack = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
+            } catch {
+                throw "Draft read-back failed after upload: $($_.Exception.Message) The draft is retained for inspection; no automatic cleanup or publication was attempted."
+            }
+            if (-not $readBack.Exists) {
+                throw "Read-back after upload did not find the release for '$Tag'. The draft, if present, is retained; no cleanup was attempted."
+            }
+            Assert-PreservedDraftState -Expected $before -Actual $readBack.Release -ZipName $zipName -Stage 'Read-back after upload'
+            if (@($readBack.Release.AssetNames | Where-Object { $_ -ceq $zipName }).Count -ne 1) {
+                throw "Read-back after upload did not confirm exactly one $zipName. The draft is retained for inspection and was not cleaned up or published."
+            }
+            [pscustomobject]@{
+                Action = 'UpdatedDraft'
+                Tag = $Tag
+                Title = [string]$before.Name
+                Notes = [string]$before.Body
+                ExistingAsset = @($before.AssetNames | Where-Object { $_ -ceq $zipName }).Count -eq 1
+                Prerelease = $before.IsPrerelease
+                UnexpectedAssets = @($unexpectedBefore)
+            }
+        }
+
+        # Release entry point (workflow environment).
+        $releaseTag = $env:GITHUB_REF_NAME
+        $releaseVersion = $env:VERSION
+        $modTitle = $env:MOD_TITLE
+        $repositoryName = $env:GITHUB_REPOSITORY
+        $releaseZip = $env:ZIP_PATH
+        if ([string]::IsNullOrWhiteSpace($releaseTag) -or [string]::IsNullOrWhiteSpace($releaseVersion) -or
+            [string]::IsNullOrWhiteSpace($modTitle) -or [string]::IsNullOrWhiteSpace($repositoryName) -or
+            [string]::IsNullOrWhiteSpace($releaseZip)) {
+            throw 'GITHUB_REF_NAME, VERSION, MOD_TITLE, GITHUB_REPOSITORY, and ZIP_PATH are required.'
+        }
+        if ($releaseVersion -cnotmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
+            throw "VERSION '$releaseVersion' is not a valid ASCII SemVer 2.0.0 core with optional prerelease/build metadata."
+        }
+        Update-DraftRelease -Tag $releaseTag -Repository $repositoryName -ZipPath $releaseZip -Title "$modTitle $releaseVersion"
 
     - name: Warn Missing NuGet Username
       if: env.NUGET_USERNAME == ''
@@ -103,4 +520,197 @@ jobs:
       if: env.NUGET_USERNAME != ''
       env:
         NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
-      run: ./.github/release-tools/Publish-NuGetPackage.ps1
+      run: |
+        #requires -Version 7.2
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+
+        function Invoke-NativeProcess {
+            <#
+            .SYNOPSIS
+            Runs an executable directly, without a shell, and captures its output and
+            exit code.
+
+            .DESCRIPTION
+            Arguments are passed individually through ProcessStartInfo.ArgumentList.
+            Environment variables are inherited and are never copied into the result.
+            A nonzero exit code is returned to the caller for explicit classification.
+            #>
+            [CmdletBinding()]
+            param(
+                [Parameter(Mandatory)]
+                [string]$FilePath,
+
+                [string[]]$Arguments = @()
+            )
+
+            if ([string]::IsNullOrWhiteSpace($FilePath)) {
+                throw 'A native executable path is required.'
+            }
+            $startInfo = [Diagnostics.ProcessStartInfo]::new()
+            $startInfo.FileName = $FilePath
+            $startInfo.UseShellExecute = $false
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+            $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+            $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+            foreach ($argument in $Arguments) {
+                if ($null -eq $argument) { throw 'Native process arguments cannot be null.' }
+                [void]$startInfo.ArgumentList.Add([string]$argument)
+            }
+
+            $process = [Diagnostics.Process]::new()
+            $process.StartInfo = $startInfo
+            try {
+                if (-not $process.Start()) { throw "Could not start native process '$FilePath'." }
+                # Read both pipes concurrently so neither can fill and deadlock the child.
+                $standardOutputTask = $process.StandardOutput.ReadToEndAsync()
+                $standardErrorTask = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                [pscustomobject]@{
+                    ExitCode = $process.ExitCode
+                    StdOut = $standardOutputTask.GetAwaiter().GetResult()
+                    StdErr = $standardErrorTask.GetAwaiter().GetResult()
+                }
+            } finally {
+                $process.Dispose()
+            }
+        }
+
+        $script:NuGetSource = 'https://api.nuget.org/v3/index.json'
+        # Output shapes this helper accepts with --skip-duplicate --force-english-output:
+        # a successful push reports "Your package was pushed."; an occupied version
+        # reports "warn : Package '<path>' already exists at feed '<feed>'." with exit 0.
+        # Live pushed and occupied-version responses are NOT RUN in local acceptance;
+        # the classification below is exercised only with injected fixture results.
+        $script:DuplicatePattern = "(?im)^\s*(?:warn\s*:\s*)?Package\s+'[^'\r\n]+'\s+already exists at feed\s+'[^'\r\n]+'\.\s*$"
+        $script:PushedPattern = '(?im)^\s*Your package was pushed\.\s*$'
+
+        function Protect-NuGetText {
+            param([AllowNull()][AllowEmptyString()][string]$Text)
+            if ($null -eq $Text) { return '' }
+            $secret = $env:NUGET_API_KEY
+            if (-not [string]::IsNullOrEmpty($secret)) {
+                return $Text.Replace($secret, '[REDACTED]')
+            }
+            return $Text
+        }
+
+        function Read-NuGetIdentity {
+            param([Parameter(Mandatory)][string]$PackagePath)
+            $fullPath = [IO.Path]::GetFullPath($PackagePath)
+            if (-not [IO.File]::Exists($fullPath)) {
+                throw "NuGet package was not found: $fullPath"
+            }
+            $fileName = [IO.Path]::GetFileName($fullPath)
+            $archive = [IO.Compression.ZipFile]::OpenRead($fullPath)
+            try {
+                $nuspecs = @($archive.Entries | Where-Object { $_.FullName -notmatch '[/\\]' -and $_.FullName.EndsWith('.nuspec', [StringComparison]::OrdinalIgnoreCase) })
+                if ($nuspecs.Count -ne 1) {
+                    throw "Expected exactly one root nuspec in '$fileName'; found $($nuspecs.Count)."
+                }
+                $reader = [IO.StreamReader]::new($nuspecs[0].Open(), [Text.UTF8Encoding]::new($false), $true)
+                try {
+                    [xml]$nuspec = $reader.ReadToEnd()
+                } finally {
+                    $reader.Dispose()
+                }
+            } finally {
+                $archive.Dispose()
+            }
+            $id = [string]$nuspec.package.metadata.id
+            if ($id -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\z') {
+                throw "The nuspec package id '$id' is not a valid package identity."
+            }
+            $prefix = "$id."
+            if (-not $fileName.StartsWith($prefix, [StringComparison]::Ordinal) -or -not $fileName.EndsWith('.nupkg', [StringComparison]::Ordinal)) {
+                throw "Package filename '$fileName' does not start with '$prefix' and end in .nupkg; cannot identify its normalized target version."
+            }
+            $normalizedVersion = $fileName.Substring($prefix.Length, $fileName.Length - $prefix.Length - '.nupkg'.Length)
+            if ($normalizedVersion -cnotmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\z') {
+                throw "Package filename '$fileName' does not carry a normalized SemVer target version."
+            }
+            [pscustomobject]@{ PackageId = $id; NormalizedVersion = $normalizedVersion; PackagePath = $fullPath; FileName = $fileName }
+        }
+
+        function Publish-NuGetPackage {
+            <#
+            .SYNOPSIS
+            Pushes the already packed nupkg to the fixed nuget.org source and turns
+            only observed occupied-version output into a visible warning-success.
+
+            .DESCRIPTION
+            A nonzero exit always fails. An exit zero with both observed signals, or
+            neither, fails as indeterminate. Only exit zero with the observed duplicate
+            signal alone succeeds with a warning that names the package ID and
+            normalized target version from the actual package filename. The warning
+            makes no claim about which tag or build originally occupied the version.
+            #>
+            [OutputType([pscustomobject])]
+            param(
+                [Parameter(Mandatory)][string]$PackagePath,
+                [scriptblock]$DotNetInvoker
+            )
+            if ([string]::IsNullOrWhiteSpace($env:NUGET_API_KEY)) {
+                throw 'NUGET_API_KEY is empty; NuGet publication requires the short-lived API key from the OIDC login step.'
+            }
+            $identity = Read-NuGetIdentity -PackagePath $PackagePath
+            if (-not $PSBoundParameters.ContainsKey('DotNetInvoker')) {
+                $DotNetInvoker = {
+                    param([string[]]$Arguments)
+                    Invoke-NativeProcess -FilePath 'dotnet' -Arguments $Arguments
+                }
+            }
+            $arguments = @(
+                'nuget', 'push', $identity.PackagePath,
+                '--api-key', $env:NUGET_API_KEY,
+                '--source', $script:NuGetSource,
+                '--skip-duplicate',
+                '--force-english-output'
+            )
+            $response = & $DotNetInvoker $arguments
+            if ($null -eq $response) {
+                throw 'dotnet nuget push returned no result; the publication outcome is unknown.'
+            }
+            $exitCode = [int]$response.ExitCode
+            $stdout = [string]$response.StdOut
+            $stderr = [string]$response.StdErr
+            $combinedOutput = "$stdout`n$stderr"
+            if ($exitCode -ne 0) {
+                $detail = Protect-NuGetText -Text (($stderr.Trim() + "`n" + $stdout.Trim()).Trim())
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = '<no captured output>' }
+                throw "dotnet nuget push failed with exit code $exitCode; this is not treated as an occupied version and the release run fails. dotnet output: $detail"
+            }
+
+            $occupiedSignal = [regex]::IsMatch($combinedOutput, $script:DuplicatePattern)
+            $pushedSignal = [regex]::IsMatch($combinedOutput, $script:PushedPattern)
+            if ($occupiedSignal -and $pushedSignal) {
+                throw 'dotnet nuget push exited 0 with both the observed pushed signal and the observed occupied-version signal; the outcome is ambiguous and is not treated as occupied or as a successful push.'
+            }
+            if (-not $occupiedSignal -and -not $pushedSignal) {
+                $detail = Protect-NuGetText -Text $(if ([string]::IsNullOrWhiteSpace($combinedOutput.Trim())) { '<no captured output>' } else { $combinedOutput.Trim() })
+                throw "dotnet nuget push exited 0 but its output matched neither the observed pushed signal nor the observed occupied-version signal; the outcome is unknown. dotnet output: $detail"
+            }
+            if ($occupiedSignal) {
+                $message = "NuGet package '$($identity.PackageId)' version '$($identity.NormalizedVersion)' already exists at nuget.org; the effective upload was skipped. The existing package was not replaced and its contents were not verified against this build. This warning does not identify which tag or build originally occupied the version."
+                Write-Warning $message
+                return [pscustomobject]@{
+                    Outcome = 'AlreadyExists'
+                    PackageId = $identity.PackageId
+                    NormalizedVersion = $identity.NormalizedVersion
+                    PackagePath = $identity.PackagePath
+                }
+            }
+            [pscustomobject]@{
+                Outcome = 'Pushed'
+                PackageId = $identity.PackageId
+                NormalizedVersion = $identity.NormalizedVersion
+                PackagePath = $identity.PackagePath
+            }
+        }
+
+        # Release entry point (workflow environment).
+        $package = $env:NUPKG_PATH
+        if ([string]::IsNullOrWhiteSpace($package)) { throw 'NUPKG_PATH is required.' }
+        $result = Publish-NuGetPackage -PackagePath $package
+        Write-Host "NuGet publication outcome for '$($result.PackageId)' normalized version '$($result.NormalizedVersion)': $($result.Outcome)."
