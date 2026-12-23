@@ -1,0 +1,74 @@
+name: Validate PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Resolve Projects
+      run: |
+        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
+        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
+        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
+        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
+        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
+
+    - name: Restore
+      run: dotnet restore $env:SOLUTION
+
+    - name: Build
+      run: dotnet build $env:SOLUTION -c Release --no-restore -p:DeployToGame=false
+
+    - name: Test
+      run: dotnet test $env:SOLUTION -c Release --no-build
+
+  formatting:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Resolve Projects
+      run: |
+        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
+        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
+        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
+        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
+        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
+
+    - name: Check CRLF
+      run: ./scripts/check-crlf.ps1
+
+    - name: Restore
+      run: dotnet restore $env:SOLUTION
+
+    - name: Format Whitespace
+      run: dotnet format $env:SOLUTION whitespace --verify-no-changes
+
+    - name: Format Style
+      run: dotnet format $env:SOLUTION style --severity warn --verify-no-changes

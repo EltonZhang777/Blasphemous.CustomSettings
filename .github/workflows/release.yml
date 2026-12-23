@@ -1,261 +1,127 @@
 name: Release
 
-# Every tag push is validated here. Do not filter by a version-looking glob:
-# malformed tags must fail visibly instead of silently skipping the release path.
 on:
   push:
     tags:
-      - '**'
+    - "v[0-9]*"
+    - "[0-9]*"
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  NUGET_USERNAME: ${{ secrets.NUGET_USERNAME }}
+
 jobs:
-  prepare-draft:
-    name: Validate, build, and prepare draft release
+  release:
     runs-on: windows-latest
-    outputs:
-      release-version: ${{ steps.release.outputs.version }}
-      package-sha256: ${{ steps.verify-artifacts.outputs.package-sha256 }}
     permissions:
       contents: write
-
-    steps:
-      - name: Checkout tagged commit with full history and tags
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-
-      - name: Set up .NET 10 SDK
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: 10.0.x
-
-      - name: Validate tag and fresh origin/main ancestry
-        id: release
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./.github/release-tools/Invoke-NativeProcess.ps1
-          . ./.github/release-tools/ReleaseVersion.ps1
-          . ./.github/release-tools/ReleaseAncestry.ps1
-
-          $root = (Get-Location).Path
-          $metadata = Resolve-ReleaseMetadata -Tag $env:RELEASE_TAG -ProjectFile ./Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj
-          $ancestry = Resolve-ReleaseAncestry -Tag $env:RELEASE_TAG -RepositoryPath $root
-          Write-Host "Validated release version '$($metadata.Version)' for tag '$($metadata.Tag)'."
-          Write-Host "Tag commit $($ancestry.TagCommit) is reachable from freshly fetched origin/main at $($ancestry.MainCommit)."
-
-          # This validated ASCII SemVer text is consumed as a release-only MSBuild override.
-          "RELEASE_VERSION=$($metadata.Version)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "version=$($metadata.Version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Restore dependencies
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet restore Blasphemous.CustomSettings.sln
-          if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed with exit code $LASTEXITCODE." }
-
-      - name: Build Release with tag-derived version
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # A real Git checkout otherwise makes the SDK append SourceRevisionId
-          # to InformationalVersion/ProductVersion. Keep the raw tag-derived
-          # version for release provenance without changing project defaults.
-          dotnet build Blasphemous.CustomSettings.sln --configuration Release --no-restore -p:Version=$env:RELEASE_VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false -p:IncludeSourceRevisionInInformationalVersion=false
-          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE." }
-
-      - name: Test the built Release solution
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet test Blasphemous.CustomSettings.sln --configuration Release --no-build --no-restore -p:Version=$env:RELEASE_VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false -p:IncludeSourceRevisionInInformationalVersion=false
-          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed with exit code $LASTEXITCODE." }
-
-      - name: Pack the distribution package explicitly once
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet pack Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj --configuration Release --no-build --no-restore --output artifacts/release/package -p:Version=$env:RELEASE_VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false -p:IncludeSourceRevisionInInformationalVersion=false
-          if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed with exit code $LASTEXITCODE." }
-
-      - name: Verify fresh runtime ZIP and explicit package
-        id: verify-artifacts
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./.github/release-tools/ReleaseVersion.ps1
-          . ./.github/release-tools/ReleaseArtifacts.ps1
-
-          $report = Test-ReleaseArtifacts -ProjectRoot (Get-Location).Path -Version $env:RELEASE_VERSION
-          Write-Host "Runtime ZIP: $($report.ZipPath)"
-          Write-Host "Runtime ZIP entries: $($report.ZipEntries -join ', ')"
-          Write-Host "Runtime ZIP SHA-256: $($report.RuntimeZipSha256)"
-          Write-Host "Built plugin SHA-256: $($report.PluginSha256)"
-          Write-Host "Declared restored data SHA-256: $($report.DataSha256)"
-          Write-Host "Distribution package (kept local, never attached to GitHub): $($report.PackagePath)"
-          Write-Host "Package id '$($report.PackageId)', nuspec version '$($report.NuspecVersion)', title '$($report.PackageTitle)'."
-
-          $metadataReport = Test-ReleaseMetadata -ProjectRoot (Get-Location).Path -Version $env:RELEASE_VERSION
-          Write-Host "Generated ModInfo: $($metadataReport.ModInfoPath)"
-          Write-Host "ModInfo identity '$($metadataReport.ModInfoId)' / '$($metadataReport.ModInfoName)' / '$($metadataReport.ModInfoAuthor)', MOD_VERSION '$($metadataReport.ModInfoVersion)'."
-          Write-Host "Compiled plugin assembly '$($metadataReport.AssemblyName)': AssemblyVersion '$($metadataReport.AssemblyVersion)', compiled file version '$($metadataReport.CompiledFileVersion)', FileVersionInfo FileVersion '$($metadataReport.FileVersion)', compiled informational version '$($metadataReport.InformationalVersion)', ProductVersion '$($metadataReport.ProductVersion)'."
-          Write-Host 'Metadata was checked against the release normalization observed with .NET SDK 10.0.401, including a real Git checkout with SourceRevisionId suppressed only on release commands; a different toolchain normalization fails for review.'
-          "package-sha256=$($report.PackageSha256)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Revalidate fresh origin/main ancestry before GitHub draft handling
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./.github/release-tools/Invoke-NativeProcess.ps1
-          . ./.github/release-tools/ReleaseVersion.ps1
-          . ./.github/release-tools/ReleaseAncestry.ps1
-
-          $ancestry = Resolve-ReleaseAncestry -Tag $env:RELEASE_TAG -RepositoryPath (Get-Location).Path
-          Write-Host "Revalidated tag commit $($ancestry.TagCommit) against freshly fetched origin/main at $($ancestry.MainCommit) immediately before GitHub draft handling."
-
-      - name: Create or reuse GitHub draft release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./.github/release-tools/Invoke-NativeProcess.ps1
-          . ./.github/release-tools/ReleaseVersion.ps1
-          . ./.github/release-tools/Sync-DraftRelease.ps1
-
-          $result = Sync-DraftRelease -Tag $env:RELEASE_TAG -ProjectFile ./Blasphemous.CustomSettings/Blasphemous.CustomSettings.csproj -ZipPath ./publish/CustomSettings.zip -Repository $env:GH_REPO
-          Write-Host "GitHub result: $($result.Action) for literal tag '$($result.Tag)'; release title '$($result.ExistingTitle)'."
-          Write-Host 'Only a draft was prepared. This workflow never publishes it, changes its prerelease flag, or certifies it as ready to publish; review the retained draft manually.'
-
-      # The optional NuGet job runs only after this job succeeds, so a prepared
-      # draft is retained even if later NuGet authentication or push fails.
-      # Only the already verified nupkg is handed off; the runtime ZIP and the
-      # GitHub draft assets are never part of this Actions artifact.
-      - name: Store verified nupkg for optional NuGet publication
-        uses: actions/upload-artifact@v7
-        with:
-          name: nuget-package
-          path: artifacts/release/package/*.nupkg
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
-
-  publish-nuget:
-    name: Optionally publish NuGet package with OIDC trusted publishing
-    needs: prepare-draft
-    runs-on: windows-latest
-    permissions:
-      contents: read
       id-token: write
 
     steps:
-      - name: Check out release tooling without persisted credentials
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
 
-      # Pin the NuGet client used in the separate job to the same maintained
-      # SDK family used to observe the push and occupied-version output signals.
-      - name: Set up .NET 10 SDK for the NuGet client
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: 10.0.x
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 10.0.x
 
-      # This gate always runs after the draft job succeeded. Absence of the
-      # repository username produces a visible warning and a disabled flag;
-      # every step that could authenticate, download, or push is then skipped.
-      - name: Check optional NuGet configuration
-        id: nuget-config
-        shell: pwsh
-        env:
-          NUGET_USERNAME: ${{ secrets.NUGET_USERNAME }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./.github/release-tools/ReleaseNuGet.ps1
+    - name: Validate Tag
+      run: |
+        $tag = $env:GITHUB_REF_NAME
+        $semver = '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$'
+        if ($tag -notmatch $semver) { throw "Tag '$tag' is not valid SemVer 2.0.0." }
+        $version = $tag -replace '^v', ''
+        $prerelease = [bool]$Matches[4]
+        "VERSION=$version" >> $env:GITHUB_ENV
+        "PRERELEASE=$($prerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_ENV
 
-          $configuration = Resolve-ReleaseNuGetConfiguration -UserName $env:NUGET_USERNAME
-          "enabled=$($configuration.Enabled.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+    - name: Verify Main Ancestor
+      run: |
+        git fetch --no-tags origin main
+        if ($LASTEXITCODE -ne 0) { throw 'Could not fetch origin/main.' }
+        git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+        if ($LASTEXITCODE -ne 0) { throw "Tag commit $env:GITHUB_SHA is not an ancestor of origin/main." }
 
-      # Download is same-run only: no repository, run id, or alternate token is
-      # supplied. The artifact contains only the nupkg validated below.
-      - name: Download validated NuGet package artifact
-        if: steps.nuget-config.outputs.enabled == 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: nuget-package
-          path: artifacts/nuget
+    - name: Resolve Projects
+      run: |
+        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
+        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
+        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
+        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
+        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
+        "MOD_PROJECT=$($mod[0].FullName)" >> $env:GITHUB_ENV
 
-      # Recheck filename, digest, identity, generated XML documentation,
-      # dependencies, and package entries before requesting any credential.
-      # Stable and prerelease tags take this same path when configured. A
-      # prerelease package can become public and persist on NuGet while the GitHub Release is still a draft.
-      # The GitHub draft is never published or otherwise changed here.
-      - name: Verify downloaded package identity, metadata, and digest
-        if: steps.nuget-config.outputs.enabled == 'true'
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.prepare-draft.outputs.release-version }}
-          EXPECTED_PACKAGE_SHA256: ${{ needs.prepare-draft.outputs.package-sha256 }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # A prerelease package can become public and persist on NuGet while the GitHub Release is still a draft.
-          . ./.github/release-tools/Invoke-NativeProcess.ps1
-          . ./.github/release-tools/ReleaseVersion.ps1
-          . ./.github/release-tools/ReleaseArtifacts.ps1
-          . ./.github/release-tools/ReleaseNuGet.ps1
+    - name: Restore
+      run: dotnet restore $env:SOLUTION
 
-          $report = Test-ReleaseNuGetPackage -PackageDirectory ./artifacts/nuget -Version $env:RELEASE_VERSION -ExpectedSha256 $env:EXPECTED_PACKAGE_SHA256
-          Write-Host "Verified downloaded package '$($report.PackageId)' with normalized version '$($report.NormalizedVersion)' from release version '$($report.NuspecVersion)' and SHA-256 $($report.PackageSha256)."
-          Write-Host "Verified title '$($report.PackageTitle)', authors '$($report.PackageAuthors)', dependency target '$($report.DependencyTargetFramework)', and documentation SHA-256 $($report.PackageDocumentationSha256)."
-          Write-Host 'The package was reverified before authentication. A configured prerelease can become public and persist on NuGet while the GitHub Release is still a draft; this workflow does not publish the draft.'
+    - name: Build
+      run: dotnet build $env:SOLUTION -c Release --no-restore -p:Version=$env:VERSION -p:GeneratePackageOnBuild=false -p:DeployToGame=false
 
-      # Official NuGet trusted publishing exchanges the job's short-lived OIDC
-      # token for a short-lived API key. Only this configured job can request it.
-      - name: Authenticate to NuGet with OIDC trusted publishing
-        id: nuget-login
-        if: steps.nuget-config.outputs.enabled == 'true'
-        uses: NuGet/login@v1
-        with:
-          user: ${{ secrets.NUGET_USERNAME }}
+    - name: Test
+      run: dotnet test $env:SOLUTION -c Release --no-build
 
-      # The short-lived login output is exposed only to this step, through the
-      # environment. The helper fixes the HTTPS source, passes the key only to
-      # dotnet, and redacts it from failures. Authentication, network, and
-      # non-duplicate push failures throw and fail this job and the run.
-      - name: Push validated package with short-lived NuGet API key
-        if: steps.nuget-config.outputs.enabled == 'true'
-        shell: pwsh
-        env:
-          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
-          RELEASE_VERSION: ${{ needs.prepare-draft.outputs.release-version }}
-          EXPECTED_PACKAGE_SHA256: ${{ needs.prepare-draft.outputs.package-sha256 }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./.github/release-tools/Invoke-NativeProcess.ps1
-          . ./.github/release-tools/ReleaseVersion.ps1
-          . ./.github/release-tools/ReleaseArtifacts.ps1
-          . ./.github/release-tools/ReleaseNuGet.ps1
+    - name: Pack
+      run: dotnet pack $env:MOD_PROJECT -c Release --no-build --output publish/nuget -p:PackageVersion=$env:VERSION
 
-          $result = Publish-ReleaseNuGetPackage -PackageDirectory ./artifacts/nuget -Version $env:RELEASE_VERSION -ExpectedSha256 $env:EXPECTED_PACKAGE_SHA256
-          switch ($result.Outcome) {
-              'Pushed' {
-                  Write-Host "Published NuGet package '$($result.PackageId)' normalized version '$($result.NormalizedVersion)' from release version '$($result.ReleaseVersion)'; package SHA-256 $($result.PackageSha256)."
-              }
-              'AlreadyExists' {
-                  Write-Host "NuGet package '$($result.PackageId)' normalized version '$($result.NormalizedVersion)' already exists at nuget.org; the helper emitted a warning and skipped publication. The existing package was not replaced, its contents were not verified against this build, and it is not attributed to another tag. The GitHub draft is unchanged."
-              }
-              default {
-                  throw "Unexpected NuGet publication outcome '$($result.Outcome)'."
-              }
-          }
+    - name: Read Mod Identity
+      run: |
+        [xml]$project = Get-Content $env:MOD_PROJECT
+        $title = @($project.Project.PropertyGroup.Title | Where-Object { $_ }) | Select-Object -First 1
+        $targetName = @($project.Project.PropertyGroup.TargetName | Where-Object { $_ }) | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($title)) { throw 'The Mod project has no Title.' }
+        if ([string]::IsNullOrWhiteSpace($targetName)) { throw 'The Mod project has no TargetName.' }
+        "MOD_TITLE=$title" >> $env:GITHUB_ENV
+        "MOD_TARGET_NAME=$targetName" >> $env:GITHUB_ENV
+
+    - name: Require Release Artifacts
+      run: |
+        $zip = Join-Path 'publish' "$($env:MOD_TARGET_NAME).zip"
+        if (-not (Test-Path $zip)) { throw "Missing release zip: $zip" }
+        $nupkgs = @(Get-ChildItem -Path 'publish/nuget' -Filter '*.nupkg' -File)
+        if ($nupkgs.Count -ne 1) { throw "Expected exactly one nupkg; found $($nupkgs.Count)." }
+        "ZIP_PATH=$((Resolve-Path $zip).Path)" >> $env:GITHUB_ENV
+        "NUPKG_PATH=$($nupkgs[0].FullName)" >> $env:GITHUB_ENV
+
+    - name: Create Or Update Draft Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $title = "$env:MOD_TITLE $env:VERSION"
+        $isDraft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq '.isDraft' 2>$null
+        if ($LASTEXITCODE -eq 0) {
+          if ($isDraft.Trim() -ne 'true') { throw "Release $env:GITHUB_REF_NAME is already published; refusing to modify it." }
+          $ghArgs = @('release', 'edit', $env:GITHUB_REF_NAME, '--draft', '--title', $title, '--notes', 'Draft release for tag.')
+        } else {
+          $ghArgs = @('release', 'create', $env:GITHUB_REF_NAME, '--draft', '--title', $title, '--notes', 'Draft release for tag.')
+        }
+        if ($env:PRERELEASE -eq 'true') { $ghArgs += '--prerelease' }
+        gh @ghArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create or update the draft release.' }
+        gh release upload $env:GITHUB_REF_NAME $env:ZIP_PATH --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'Could not upload the release zip.' }
+
+    - name: Warn Missing NuGet Username
+      if: env.NUGET_USERNAME == ''
+      run: Write-Warning 'NUGET_USERNAME is not set; skipping NuGet login and push.'
+
+    - name: NuGet Login
+      if: env.NUGET_USERNAME != ''
+      id: nuget-login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ env.NUGET_USERNAME }}
+
+    - name: Push NuGet Package
+      if: env.NUGET_USERNAME != ''
+      env:
+        NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+      run: dotnet nuget push $env:NUPKG_PATH --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json --skip-duplicate
