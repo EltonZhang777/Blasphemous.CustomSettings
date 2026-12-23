@@ -12,7 +12,7 @@ defaults:
     shell: pwsh
 
 jobs:
-  validate:
+  build-and-test:
     runs-on: windows-latest
 
     steps:
@@ -25,15 +25,7 @@ jobs:
         dotnet-version: 10.0.x
 
     - name: Resolve Projects
-      run: |
-        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
-        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
-        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
-        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
-        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
-
-    - name: Check CRLF
-      run: ./scripts/check-crlf.ps1
+      run: ./.github/release-tools/Resolve-Projects.ps1
 
     - name: Restore
       run: dotnet restore $env:SOLUTION
@@ -43,6 +35,27 @@ jobs:
 
     - name: Test
       run: dotnet test $env:SOLUTION -c Release --no-build
+
+  formatting:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Resolve Projects
+      run: ./.github/release-tools/Resolve-Projects.ps1
+
+    - name: Check CRLF
+      run: ./scripts/check-crlf.ps1
+
+    - name: Restore
+      run: dotnet restore $env:SOLUTION
 
     - name: Format Whitespace
       run: dotnet format $env:SOLUTION whitespace --verify-no-changes

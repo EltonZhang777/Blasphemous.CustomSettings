@@ -37,12 +37,10 @@ jobs:
     - name: Validate Tag
       run: |
         $tag = $env:GITHUB_REF_NAME
-        $semver = '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$'
-        if ($tag -notmatch $semver) { throw "Tag '$tag' is not valid SemVer 2.0.0." }
-        $version = $tag -replace '^v', ''
-        $prerelease = [bool]$Matches[4]
+        $semver = '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$'
+        if ($tag -cnotmatch $semver) { throw "Tag '$tag' is not valid SemVer 2.0.0 with an optional lowercase v." }
+        $version = $tag -creplace '^v', ''
         "VERSION=$version" >> $env:GITHUB_ENV
-        "PRERELEASE=$($prerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_ENV
 
     - name: Verify Main Ancestor
       run: |
@@ -52,13 +50,7 @@ jobs:
         if ($LASTEXITCODE -ne 0) { throw "Tag commit $env:GITHUB_SHA is not an ancestor of origin/main." }
 
     - name: Resolve Projects
-      run: |
-        $solutions = @(Get-ChildItem -Path . -Filter *.sln -File)
-        if ($solutions.Count -ne 1) { throw "Expected exactly one root solution; found $($solutions.Count)." }
-        $mod = @(Get-ChildItem -Path Blasphemous.CustomSettings -Filter *.csproj -File)
-        if ($mod.Count -ne 1) { throw "Expected exactly one Mod project; found $($mod.Count)." }
-        "SOLUTION=$($solutions[0].FullName)" >> $env:GITHUB_ENV
-        "MOD_PROJECT=$($mod[0].FullName)" >> $env:GITHUB_ENV
+      run: ./.github/release-tools/Resolve-Projects.ps1
 
     - name: Restore
       run: dotnet restore $env:SOLUTION
@@ -94,20 +86,7 @@ jobs:
     - name: Create Or Update Draft Release
       env:
         GH_TOKEN: ${{ github.token }}
-      run: |
-        $title = "$env:MOD_TITLE $env:VERSION"
-        $isDraft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq '.isDraft' 2>$null
-        if ($LASTEXITCODE -eq 0) {
-          if ($isDraft.Trim() -ne 'true') { throw "Release $env:GITHUB_REF_NAME is already published; refusing to modify it." }
-          $ghArgs = @('release', 'edit', $env:GITHUB_REF_NAME, '--draft', '--title', $title, '--notes', 'Draft release for tag.')
-        } else {
-          $ghArgs = @('release', 'create', $env:GITHUB_REF_NAME, '--draft', '--title', $title, '--notes', 'Draft release for tag.')
-        }
-        if ($env:PRERELEASE -eq 'true') { $ghArgs += '--prerelease' }
-        gh @ghArgs
-        if ($LASTEXITCODE -ne 0) { throw 'Could not create or update the draft release.' }
-        gh release upload $env:GITHUB_REF_NAME $env:ZIP_PATH --clobber
-        if ($LASTEXITCODE -ne 0) { throw 'Could not upload the release zip.' }
+      run: ./.github/release-tools/Update-DraftRelease.ps1
 
     - name: Warn Missing NuGet Username
       if: env.NUGET_USERNAME == ''
@@ -124,4 +103,4 @@ jobs:
       if: env.NUGET_USERNAME != ''
       env:
         NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
-      run: dotnet nuget push $env:NUPKG_PATH --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json --skip-duplicate
+      run: ./.github/release-tools/Publish-NuGetPackage.ps1

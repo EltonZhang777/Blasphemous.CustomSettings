@@ -14,19 +14,22 @@ jobs:
 
     env:
       WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-      RELEASE_NAME: ${{ github.event.release.name }}
-      RELEASE_URL: ${{ github.event.release.html_url }}
 
     steps:
+    - name: Check Webhook Configuration
+      id: webhook
+      shell: pwsh
+      run: |
+        $configured = -not [string]::IsNullOrWhiteSpace($env:WEBHOOK_URL)
+        "configured=$($configured.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
     - name: Warn Missing Webhook
-      if: env.WEBHOOK_URL == ''
-      run: echo "::warning::WEBHOOK_URL is not set; skipping the Discord notification."
+      if: steps.webhook.outputs.configured != 'true'
+      run: echo "::warning::WEBHOOK_URL is not set or blank; skipping the Discord notification."
 
     - name: Notify Discord
-      if: env.WEBHOOK_URL != ''
-      run: |
-        payload=$(jq -n --arg content "Release published: $RELEASE_NAME - $RELEASE_URL" '{content: $content}')
-        curl --silent --show-error --fail-with-body \
-          -H "Content-Type: application/json" \
-          -d "$payload" \
-          "$WEBHOOK_URL"
+      if: steps.webhook.outputs.configured == 'true'
+      uses: step-security/github-releases-to-discord@v1.20.0
+      with:
+        webhook_url: ${{ secrets.WEBHOOK_URL }}
+        footer_timestamp: true
