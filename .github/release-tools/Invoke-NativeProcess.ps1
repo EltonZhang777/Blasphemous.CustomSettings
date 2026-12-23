@@ -39,13 +39,13 @@ function Invoke-NativeProcess {
     try {
         if (-not $process.Start()) { throw "Could not start native process '$FilePath'." }
         # Read both pipes concurrently so neither can fill and deadlock the child.
-        $standardOutput = $process.StandardOutput.ReadToEndAsync()
-        $standardError = $process.StandardError.ReadToEndAsync()
+        $standardOutputTask = $process.StandardOutput.ReadToEndAsync()
+        $standardErrorTask = $process.StandardError.ReadToEndAsync()
         $process.WaitForExit()
         [pscustomobject]@{
             ExitCode = $process.ExitCode
-            StdOut = $standardOutput.GetAwaiter().GetResult()
-            StdErr = $standardError.GetAwaiter().GetResult()
+            StdOut = $standardOutputTask.GetAwaiter().GetResult()
+            StdErr = $standardErrorTask.GetAwaiter().GetResult()
         }
     } finally {
         $process.Dispose()

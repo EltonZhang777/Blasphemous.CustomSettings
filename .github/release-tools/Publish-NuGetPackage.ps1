@@ -5,10 +5,11 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Invoke-NativeProcess.ps1')
 
 $script:NuGetSource = 'https://api.nuget.org/v3/index.json'
-# Observed with dotnet SDK 10.0.401 / NuGet client 7.6.0 using
-# --skip-duplicate --force-english-output: 201 reports "Your package was
-# pushed."; 409 reports "Package '<path>' already exists at feed '<feed>'."
-# with exit 0; authentication, server, and transport failures are nonzero.
+# Output shapes this helper accepts with --skip-duplicate --force-english-output:
+# a successful push reports "Your package was pushed."; an occupied version
+# reports "Package '<path>' already exists at feed '<feed>'." with exit 0.
+# Live pushed and occupied-version responses are NOT RUN in local acceptance;
+# the classification below is exercised only with injected fixture results.
 $script:DuplicatePattern = "(?im)^\s*Package\s+'[^'\r\n]+'\s+already exists at feed\s+'[^'\r\n]+'\.\s*$"
 $script:PushedPattern = '(?im)^\s*Your package was pushed\.\s*$'
 

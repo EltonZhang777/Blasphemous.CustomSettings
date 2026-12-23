@@ -111,7 +111,9 @@ function ConvertTo-ReleaseRepository {
         throw "Repository must be an explicit owner/name pair, not '$Repository'."
     }
     $parts = $Repository.Split('/')
-    [pscustomobject]@{ FullName = $Repository; Owner = $parts[0]; Name = $parts[1] }
+    $repositoryParts = [pscustomobject]@{ FullName = $Repository; Owner = $parts[0]; Name = $parts[1] }
+    $repositoryParts.PSTypeNames.Insert(0, 'CustomSettings.ReleaseRepository')
+    return $repositoryParts
 }
 
 function ConvertTo-ReleaseSnapshot {
@@ -186,10 +188,10 @@ function Get-ReleaseByLiteralTag {
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][string]$Tag,
-        [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][ValidateScript({ $_.PSTypeNames -ccontains 'CustomSettings.ReleaseRepository' })][pscustomobject]$Repository,
         [Parameter(Mandatory)][scriptblock]$GhInvoker
     )
-    $repositoryParts = ConvertTo-ReleaseRepository -Repository $Repository
+    $repositoryParts = $Repository
     $encodedTag = [Uri]::EscapeDataString($Tag)
     $publishedResponse = & $GhInvoker @(
         'api', '--include', '--method', 'GET',
@@ -340,7 +342,7 @@ function Update-DraftRelease {
         }
     }
 
-    $lookup = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts.FullName -GhInvoker $GhInvoker
+    $lookup = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
     if ($lookup.Exists -and -not $lookup.Release.IsDraft) {
         throw "Release for literal tag '$Tag' is published; refusing to modify its title, notes, flags, or assets."
     }
@@ -355,7 +357,7 @@ function Update-DraftRelease {
         Assert-GhMutationSucceeded -Response $createResult -Action 'gh release create' -RetentionMessage 'A draft may have been created and may be incomplete; it is retained for inspection. No automatic cleanup, publication, or flag change was attempted.'
 
         try {
-            $readBack = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts.FullName -GhInvoker $GhInvoker
+            $readBack = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
         } catch {
             throw "Draft read-back failed after create: $($_.Exception.Message) Any created draft is retained; no automatic cleanup or publication was attempted."
         }
@@ -405,7 +407,7 @@ function Update-DraftRelease {
 
     # The last read happens immediately before the modifying command. If the
     # draft was published or its preserved state changed, fail without upload.
-    $currentLookup = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts.FullName -GhInvoker $GhInvoker
+    $currentLookup = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
     if (-not $currentLookup.Exists) {
         throw "Existing draft for '$Tag' disappeared before upload; refusing to create or modify a release in this state."
     }
@@ -418,7 +420,7 @@ function Update-DraftRelease {
     Assert-GhMutationSucceeded -Response $uploadResult -Action 'gh release upload --clobber' -RetentionMessage 'Replacement is not atomic: the previous asset may already be removed or the replacement may be missing or incomplete. The draft is retained for inspection; no automatic cleanup, publication, or flag change was attempted.'
 
     try {
-        $readBack = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts.FullName -GhInvoker $GhInvoker
+        $readBack = Get-ReleaseByLiteralTag -Tag $Tag -Repository $repositoryParts -GhInvoker $GhInvoker
     } catch {
         throw "Draft read-back failed after upload: $($_.Exception.Message) The draft is retained for inspection; no automatic cleanup or publication was attempted."
     }

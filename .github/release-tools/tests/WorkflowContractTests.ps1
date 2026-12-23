@@ -47,6 +47,15 @@ function Get-RunBlock([string]$Text, [string]$StepName) {
     return ($block -join "`n")
 }
 
+function Test-ConfiguredOutputGuard([string]$Condition, [string]$ActualOutput) {
+    $conditionMatch = [regex]::Match($Condition, "\Asteps\.webhook\.outputs\.configured\s*(?<operator>==|!=)\s*'(?<expected>[^']+)'\z")
+    if (-not $conditionMatch.Success) { throw "Unsupported webhook condition: $Condition" }
+    if ($ActualOutput -cnotmatch '\Aconfigured=(?<value>[^\r\n]+)\z') { throw "Unexpected normalized webhook output: $ActualOutput" }
+    $equal = [string]::Equals($Matches['value'], $conditionMatch.Groups['expected'].Value, [StringComparison]::Ordinal)
+    if ($conditionMatch.Groups['operator'].Value -ceq '==') { return $equal }
+    return -not $equal
+}
+
 $testTemp = Join-Path ([IO.Path]::GetTempPath()) ('dsh-workflow-contract-tests-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($testTemp)
 try {
@@ -120,6 +129,10 @@ try {
     Assert-Equal 1 ([regex]::Matches($discord, '(?m)^      uses: ').Count) 'Discord references exactly one action'
     Assert-True ($discord -cnotmatch '(?m)^      uses: (?!step-security/github-releases-to-discord@v1\.20\.0$)') 'Discord has no other action reference'
     $normalizeBlock = Get-RunBlock $discord 'Check Webhook Configuration'
+    $guardMatches = [regex]::Matches($discord, "(?m)^      if: (?<condition>steps\.webhook\.outputs\.configured (?:==|!=) '[^']+')\r?$")
+    if ($guardMatches.Count -ne 2) { throw 'Expected exactly the warning and notification webhook output guards.' }
+    $warningGuard = $guardMatches[0].Groups['condition'].Value
+    $notifyGuard = $guardMatches[1].Groups['condition'].Value
     $configCases = @(
         @{ Label = 'absent'; Value = $null; Expected = 'configured=false' },
         @{ Label = 'empty'; Value = ''; Expected = 'configured=false' },
@@ -133,9 +146,10 @@ try {
         [IO.File]::WriteAllText($outputFile, '', $script:utf8NoBom)
         Invoke-BlockWithEnvironment $normalizeBlock @{ WEBHOOK_URL = $case.Value; GITHUB_OUTPUT = $outputFile }
         Assert-Equal "$($case.Expected)`n" (([IO.File]::ReadAllText($outputFile)).Replace("`r`n", "`n")) "Discord normalization handles $($case.Label)"
+        $actualOutput = ([IO.File]::ReadAllText($outputFile)).Replace("`r`n", "`n").TrimEnd("`n")
         $configured = ($case.Expected -eq 'configured=true')
-        Assert-Equal $configured (-not ($case.Expected -ne 'configured=true')) "Discord warning condition skips a request for $($case.Label)"
-        Assert-Equal $configured ($case.Expected -eq 'configured=true') "Discord notification condition follows normalized configuration for $($case.Label)"
+        Assert-Equal (-not $configured) (Test-ConfiguredOutputGuard -Condition $warningGuard -ActualOutput $actualOutput) "Discord warning guard skips a request for $($case.Label)"
+        Assert-Equal $configured (Test-ConfiguredOutputGuard -Condition $notifyGuard -ActualOutput $actualOutput) "Discord notification guard follows actual normalized output for $($case.Label)"
         Remove-Item -LiteralPath $outputFile
     }
 
