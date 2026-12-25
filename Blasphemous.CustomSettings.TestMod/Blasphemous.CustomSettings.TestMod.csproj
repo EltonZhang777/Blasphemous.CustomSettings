@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net35</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+
+    <Description>In-game verification Mod for Blasphemous 1.</Description>
+    <Version>0.1.0</Version>
+    <TargetName>Blasphemous.CustomSettings.TestMod</TargetName>
+
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <IsPackable>false</IsPackable>
+
+    <PackageStagingFolder>$(MSBuildProjectDirectory)\obj\package\$(AssemblyName)-$([System.Guid]::NewGuid().ToString("N"))</PackageStagingFolder>
+    <PackageFile>$(MSBuildProjectDirectory)\publish\$(AssemblyName).zip</PackageFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Blasphemous.GameLibs" Version="4.0.67" />
+    <PackageReference Include="Blasphemous.ModdingAPI" Version="3.0.1" />
+    <PackageReference Include="Blasphemous.NewbieEltonLibs" Version="0.2.1" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net35" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <Import Project="TargetProjectReference.props" Condition="Exists('TargetProjectReference.props')" />
+
+  <Target Name="ValidateTargetProject" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(TargetProjectPath)' == ''" Text="Target project path is not configured." />
+    <Error Condition="!Exists('$(TargetProjectPath)')" Text="Target project not found: $(TargetProjectPath)" />
+  </Target>
+
+  <Target Name="PackageVerificationMod" AfterTargets="Build">
+    <MSBuild Projects="@(ProjectReference)" Targets="GetTargetPath">
+      <Output TaskParameter="TargetOutputs" ItemName="TargetProjectAssemblies" />
+    </MSBuild>
+    <ItemGroup>
+      <PluginAssemblies Include="$(TargetPath)" />
+      <PluginAssemblies Include="@(TargetProjectAssemblies)" />
+      <VerificationRuntimeDependency Include="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)' == 'Blasphemous.NewbieEltonLibs'" />
+    </ItemGroup>
+    <Error Condition="'@(TargetProjectAssemblies)' == ''" Text="PackageVerificationMod: the target project assembly was not produced." />
+    <Error Condition="'@(VerificationRuntimeDependency)' == ''" Text="PackageVerificationMod: the bundled dependency 'Blasphemous.NewbieEltonLibs' was not found in the reference copy local paths." />
+    <MakeDir Directories="$(PackageStagingFolder)\plugins;$(PackageStagingFolder)\data" />
+    <Copy SourceFiles="@(PluginAssemblies)" DestinationFolder="$(PackageStagingFolder)\plugins" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(VerificationRuntimeDependency)" DestinationFolder="$(PackageStagingFolder)\data" SkipUnchangedFiles="true" />
+    <MakeDir Directories="$(MSBuildProjectDirectory)\publish" />
+    <ZipDirectory SourceDirectory="$(PackageStagingFolder)" DestinationFile="$(PackageFile)" Overwrite="true" />
+  </Target>
+
+</Project>

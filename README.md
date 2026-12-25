@@ -22,7 +22,7 @@ dotnet build .\Blasphemous.CustomSettings.sln --configuration Release --no-resto
 dotnet test .\Blasphemous.CustomSettings.sln --configuration Release --no-build
 ```
 
-The solution retains the original production project and its project ID, and adds the adjacent `Blasphemous.CustomSettings.Tests` project. The production project directly references `Blasphemous.NewbieEltonLibs` `0.2.1` (along with the existing `Blasphemous.GameLibs` `4.0.67` and `Blasphemous.ModdingAPI` `3.0.1` references). The test project directly references the real nested production project; it does not copy, link, stub, or recompile production source.
+The solution retains the original production project and its project ID, and adds the adjacent `Blasphemous.CustomSettings.Tests` project plus the separately packaged `Blasphemous.CustomSettings.TestMod` verification probe described below. The production project directly references `Blasphemous.NewbieEltonLibs` `0.2.1` (along with the existing `Blasphemous.GameLibs` `4.0.67` and `Blasphemous.ModdingAPI` `3.0.1` references). The test project directly references the real nested production project; it does not copy, link, stub, or recompile production source.
 
 ### The blank test entry
 
@@ -194,6 +194,14 @@ The accepted [ADR 0002](docs/adr/0002-template-baseline-migration-boundaries.md)
 - Discord uses the reference pinned action and inputs, but keeps the inline whitespace-aware warning/skip gate required for absent or blank `WEBHOOK_URL`, rather than the reference's fail-fast shell guard.
 
 All release PowerShell, including `Invoke-NativeProcess`, the draft functions, `Read-NuGetIdentity`, and the push classifier, is defined directly in the relevant `release.yml` step. No standalone PowerShell script or PowerShell contract-test suite is checked in, and no workflow calls one. ADR 0002 remains an accepted historical decision record; these implementation details do not rewrite its decisions. Local fixture checks of the inline blocks do not establish that GitHub Actions, the third-party Discord action, GitHub Releases, NuGet, or a live webhook behaved as observed in a hosted run.
+
+## In-game verification test mod
+
+The solution also builds `Blasphemous.CustomSettings.TestMod`, a separate `net35` startup probe for Blasphemous 1. Following the merged [CustomBackgrounds test-mod PR #40](https://github.com/EltonZhang777/Blasphemous.CustomBackgrounds/pull/40) and the later [Stats verification probe](https://github.com/EltonZhang777/Blasphemous.Framework.Stats/commit/92bbc4757888fdae7266bcb19ada1de86cce6c45), it creates one otherwise empty `BlasMod` and logs `[Blasphemous.CustomSettings.TestMod] STARTUP_READY` after BepInEx starts it. It has no settings registrations, commands, configuration, patches, gameplay behavior, or calls to the CustomSettings API.
+
+A Release build writes `Blasphemous.CustomSettings.TestMod/publish/Blasphemous.CustomSettings.TestMod.zip`. The archive contains exactly three DLLs: the fresh probe, the `CustomSettings.dll` produced by the same build, and the restored `Blasphemous.NewbieEltonLibs` `0.2.1` runtime dependency. It preserves the production relative layout: the first two are under `plugins/` and the bundled dependency is under `data/`. Neither the probe nor its archive enters `publish/CustomSettings.zip`, the production NuGet package, or ordinary deployment targets. The probe is intended for controlled runtime verification, not normal installation.
+
+See [ADR 0003](docs/adr/0003-separate-in-game-verification-test-mod.md) for the identity, packaging, dependency boundary, and cleanup rules. The [2026-12-25 startup smoke record](docs/verification/2026-12-25-test-mod-startup-smoke.md) separates observed local checks and one real startup from unverified API, UI, save, gameplay, and distribution-combination claims.
 
 ## Documentation heritage and untouched inputs
 
