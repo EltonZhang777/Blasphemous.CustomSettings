@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <TargetProjectPath>..\Blasphemous.CustomSettings\Blasphemous.CustomSettings.csproj</TargetProjectPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TargetProjectPath)" />
+  </ItemGroup>
+</Project>
